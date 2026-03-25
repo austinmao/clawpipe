@@ -3,11 +3,19 @@
 US3: Converts natural-language intent into a validated PipelineTemplate
 through deterministic keyword extraction, skill catalog lookup, stage
 decomposition, and config generation.
+
+v0.5.0 additions:
+- validate_stage_paths(): check that script paths referenced in stage commands exist
+- refine_with_llm(): optional LLM-driven config refinement via CLAWPIPE_PLANNER_CMD
 """
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
+from pathlib import Path
 from typing import Any
 
 from clawpipe.models import PipelineTemplate, ReasoningMode, TemplateStatus
@@ -16,6 +24,8 @@ from clawpipe.models import PipelineTemplate, ReasoningMode, TemplateStatus
 # ---------------------------------------------------------------------------
 # Intent parsing
 # ---------------------------------------------------------------------------
+
+_EXPLORATION_KEYWORDS = frozenset({"explore", "discover", "investigate", "audit"})
 
 _DOMAIN_KEYWORDS: dict[str, str] = {
     "email": "email",
@@ -41,6 +51,18 @@ def parse_intent(intent: str) -> dict[str, Any]:
         {"domain": str, "count": int, "target": str, "constraints": []}
     """
     lower = intent.lower()
+
+    # Exploration detection — check before domain keywords
+    lower_words = set(lower.split())
+    if lower_words & _EXPLORATION_KEYWORDS:
+        from clawpipe.exploration import generate_exploration_template
+        return {
+            "domain": "exploration",
+            "count": 1,
+            "target": intent,
+            "constraints": [],
+            "exploration_template": generate_exploration_template(intent),
+        }
 
     # Domain detection — first match wins
     domain = "campaign"  # default fallback
@@ -265,7 +287,7 @@ def generate_config(
     # Insert approval gate before final send/deploy stage
     config_stages = _insert_approval_gate(config_stages)
 
-    return {
+    result = {
         "pipeline": {
             "name": f"generated-{_slugify(intent)[:40]}",
             "version": "0.1.0",
@@ -278,6 +300,15 @@ def generate_config(
         },
         "skills_used": [s["name"] for s in skills],
     }
+
+    # v0.5.0: Validate that script paths referenced in commands exist
+    missing = validate_stage_paths(result)
+    if missing:
+        raise ValueError(
+            f"Pipeline config references missing script paths: {', '.join(missing)}"
+        )
+
+    return result
 
 
 def _infer_reasoning_mode(stage_name: str) -> str:
@@ -317,6 +348,93 @@ def _slugify(text: str) -> str:
     """Convert text to a URL-safe slug."""
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", text.lower()).strip("-")
     return slug
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0: Stage path validation
+# ---------------------------------------------------------------------------
+
+# Interpreters that precede a script path in a command string
+_INTERPRETER_PREFIXES = frozenset({"bash", "sh", "python3", "python", "node", "ruby", "perl"})
+
+
+def validate_stage_paths(config: dict) -> list[str]:
+    """Check that script paths referenced in stage commands exist on disk.
+
+    For each stage, the ``command`` field is split into tokens.  If the first
+    token is a known interpreter (bash, python3, etc.), the *second* token is
+    treated as the script path; otherwise the first token is used.  Only
+    tokens that look like file paths (contain ``/`` or ``.``) are validated.
+
+    Args:
+        config: A pipeline config dict (as returned by :func:`generate_config`).
+
+    Returns:
+        List of missing file paths (empty if all valid).
+    """
+    missing: list[str] = []
+    for stage in config.get("stages", []):
+        command = stage.get("command", "")
+        if not command:
+            continue
+        parts = command.split()
+        if not parts:
+            continue
+
+        # Determine the candidate script path
+        if parts[0] in _INTERPRETER_PREFIXES and len(parts) > 1:
+            candidate = parts[1]
+        else:
+            candidate = parts[0]
+
+        # Only validate tokens that look like file paths
+        if "/" in candidate or "." in candidate:
+            if not Path(candidate).exists():
+                missing.append(candidate)
+
+    return missing
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0: LLM-based config refinement
+# ---------------------------------------------------------------------------
+
+
+def refine_with_llm(config: dict, intent: str) -> dict | None:
+    """Optionally refine a pipeline config via an external planner command.
+
+    If the ``CLAWPIPE_PLANNER_CMD`` environment variable is set, the command
+    is invoked as a subprocess.  The JSON-encoded config is passed on stdin
+    and the command is expected to return a refined config as JSON on stdout.
+
+    Args:
+        config: The template pipeline config dict.
+        intent: The original intent string (unused by default, available for
+            planner commands that accept it via env or stdin wrapper).
+
+    Returns:
+        The refined config dict, or ``None`` if the env var is unset or the
+        command fails (graceful degradation — the caller uses the original
+        template config).
+    """
+    planner_cmd = os.environ.get("CLAWPIPE_PLANNER_CMD")
+    if not planner_cmd:
+        return None
+
+    try:
+        proc = subprocess.run(
+            planner_cmd.split(),
+            input=json.dumps(config),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            shell=False,
+        )
+        if proc.returncode != 0:
+            return None
+        return json.loads(proc.stdout)
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------

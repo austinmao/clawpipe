@@ -27,7 +27,8 @@ class TestAddLesson:
                 lesson_text="Stage one failed with rate limit on attempt 2. Added backoff.",
             )
 
-        assert result is not None
+        assert isinstance(result, dict), "add_lesson must return a dict on success"
+        assert "id" in result, "Response must contain an 'id' field"
         assert result["id"] == "mem0-123"
 
     def test_add_lesson_with_agent_namespace(self):
@@ -47,7 +48,8 @@ class TestAddLesson:
                 agent_namespace="sales-lumina",
             )
 
-        assert result is not None
+        assert isinstance(result, dict), "add_lesson must return a dict on success"
+        assert "id" in result, "Response must contain an 'id' field"
         call_kwargs = mock_httpx.post.call_args
         assert call_kwargs.kwargs["json"]["user_id"] == "sales-lumina"
 
@@ -94,8 +96,9 @@ class TestSearchLessons:
                 query="rate limit retry",
             )
 
-        assert result is not None
+        assert isinstance(result, list), "search_lessons must return a list"
         assert len(result) == 2
+        assert "id" in result[0], "Each result must contain an 'id' field"
         assert result[0]["id"] == "mem0-001"
 
     def test_search_lessons_results_key(self):

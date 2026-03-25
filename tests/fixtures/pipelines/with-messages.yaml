@@ -1,0 +1,21 @@
+pipeline:
+  name: test-message-pipeline
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 0
+  backoff: none
+stages:
+  - name: brand-extract
+    command: echo "primary_color=#14B8A6"
+    publishes:
+      - brand_tokens
+  - name: build-html
+    command: echo "html built"
+    depends_on:
+      - brand-extract
+    subscribes:
+      - brand_tokens
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"

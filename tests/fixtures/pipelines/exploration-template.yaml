@@ -1,0 +1,37 @@
+pipeline:
+  name: exploration-test
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 0
+  backoff: none
+goals:
+  - name: novelty
+    metric_ref: "quality_score.feedback"
+    target: ">= 0.5"
+stages:
+  - name: generate-hypothesis
+    command: echo "hypothesis generated"
+    reasoning_mode: react
+  - name: test-hypothesis
+    command: echo "tested"
+    depends_on:
+      - generate-hypothesis
+  - name: evaluate-results
+    command: echo "evaluated"
+    depends_on:
+      - test-hypothesis
+  - name: decide
+    type: approval
+    depends_on:
+      - evaluate-results
+    approval_options:
+      - value: refine
+        label: "Refine"
+      - value: publish
+        label: "Publish"
+      - value: discard
+        label: "Discard"
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"

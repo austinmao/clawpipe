@@ -45,10 +45,10 @@ def _run_clawpipe_cli(*args: str, cwd: Path | None = None) -> subprocess.Complet
 
 
 def test_version_flag():
-    """`python3 -m clawpipe --version` prints '0.3.0' and exits 0."""
+    """`python3 -m clawpipe --version` prints '0.5.0' and exits 0."""
     result = _run_clawpipe("--version")
     assert result.returncode == 0
-    assert "0.3.0" in result.stdout or "0.3.0" in result.stderr
+    assert "0.5.0" in result.stdout or "0.5.0" in result.stderr
 
 
 def test_python_m_clawpipe_version_parity():

@@ -53,6 +53,27 @@ EVENT_TYPES: frozenset[str] = frozenset([
     "trigger_queued",
     "factory_generated",
     "rubric_generated",
+    # v0.4.0 — reasoning, RAG, messages, observability, waves, priority
+    "reasoning_step",
+    "rag_retrieved",
+    "rag_empty",
+    "message_published",
+    "message_received",
+    "opik_unavailable",
+    "guardrail_evaluated",
+    "wave_dispatched",
+    "priority_dequeued",
+    # v0.5.0 — agent dispatch, RAG validation, learning, exploration
+    "agent_dispatched",
+    "agent_completed",
+    "agent_timeout",
+    "rag_validated",
+    "rag_stale_filtered",
+    "helpfulness_updated",
+    "priming_measured",
+    "principle_extracted",
+    "discovery_trigger",
+    "exploration_finding",
 ])
 
 

@@ -20,11 +20,22 @@ from clawpipe.lessons import (
     evaluate_with_llm_judge,
     extract_lessons,
     invalidate_stale_cache,
+    measure_priming_effectiveness,
+    mine_event_log,
     normalize_error_signature,
     prime_lessons,
     track_error_frequency,
+    transform_to_principle,
 )
-from clawpipe.models import SkillCandidate, SkillCandidateStatus
+from clawpipe.models import PrimingEffectiveness, SkillCandidate, SkillCandidateStatus
+
+
+@pytest.fixture(autouse=True)
+def clean_lessons_env(monkeypatch):
+    """Clear lesson-related env vars before each test."""
+    monkeypatch.delenv("CLAWPIPE_PRIOR_FAILURES", raising=False)
+    monkeypatch.delenv("CLAWPIPE_MEM0_CONTEXT", raising=False)
+    monkeypatch.delenv("CLAWPIPE_LLM_JUDGE", raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -203,7 +214,7 @@ def test_prime_lessons_from_5_prior_runs(tmp_path):
     assert len(lessons) == 5
 
 
-def test_prime_lessons_sets_env_var(tmp_path, monkeypatch):
+def test_prime_lessons_sets_env_var(tmp_path):
     """prime_lessons sets CLAWPIPE_PRIOR_FAILURES as a JSON-encoded env var."""
     pipeline_type = "website-build"
     run_dir = tmp_path / "run-001"
@@ -214,9 +225,6 @@ def test_prime_lessons_sets_env_var(tmp_path, monkeypatch):
             _stage_failed_event("run-001", "build", "external", "connection refused"),
         ],
     )
-
-    # Ensure the env var is not set before the call
-    monkeypatch.delenv("CLAWPIPE_PRIOR_FAILURES", raising=False)
 
     prime_lessons(
         runs_dir=tmp_path,
@@ -233,12 +241,10 @@ def test_prime_lessons_sets_env_var(tmp_path, monkeypatch):
     assert len(parsed) >= 1
 
 
-def test_prime_lessons_empty_runs_sets_empty_list(tmp_path, monkeypatch):
+def test_prime_lessons_empty_runs_sets_empty_list(tmp_path):
     """No prior run directories → env var set to empty JSON array."""
     runs_dir = tmp_path / "runs"
     runs_dir.mkdir()
-
-    monkeypatch.delenv("CLAWPIPE_PRIOR_FAILURES", raising=False)
 
     prime_lessons(
         runs_dir=runs_dir,
@@ -294,7 +300,7 @@ def test_mem0_dual_write_mock(tmp_path):
     assert mock_mem0_client.add.call_count >= 1
 
 
-def test_mem0_unavailable_does_not_block_lessons(tmp_path, monkeypatch):
+def test_mem0_unavailable_does_not_block_lessons(tmp_path):
     """If Mem0 is unavailable (ImportError or timeout), lessons still complete."""
     pipeline_type = "website-build"
     run_dir = tmp_path / "run-001"
@@ -303,8 +309,6 @@ def test_mem0_unavailable_does_not_block_lessons(tmp_path, monkeypatch):
         log_file,
         [_stage_failed_event("run-001", "build", "external", "connection refused")],
     )
-
-    monkeypatch.delenv("CLAWPIPE_PRIOR_FAILURES", raising=False)
 
     # Simulate Mem0 unavailable by making MemoryClient raise ImportError
     with patch("clawpipe.lessons.MemoryClient", side_effect=ImportError("mem0 not installed"), create=True):
@@ -327,9 +331,8 @@ def test_mem0_unavailable_does_not_block_lessons(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_evaluate_llm_judge_heuristic(monkeypatch):
+def test_evaluate_llm_judge_heuristic():
     """Without CLAWPIPE_LLM_JUDGE env var, heuristic scores are returned."""
-    monkeypatch.delenv("CLAWPIPE_LLM_JUDGE", raising=False)
     scores = evaluate_with_llm_judge(
         stage_output="This is a well-written comprehensive output covering all sections.",
         stage_name="generate-content",
@@ -342,9 +345,8 @@ def test_evaluate_llm_judge_heuristic(monkeypatch):
         assert 0.0 <= scores[key] <= 1.0
 
 
-def test_evaluate_llm_judge_short_output(monkeypatch):
+def test_evaluate_llm_judge_short_output():
     """Very short output should produce lower heuristic scores."""
-    monkeypatch.delenv("CLAWPIPE_LLM_JUDGE", raising=False)
     short_scores = evaluate_with_llm_judge("hi", "stage", "type")
     long_scores = evaluate_with_llm_judge(
         "This is a comprehensive detailed output with multiple paragraphs " * 20,
@@ -391,7 +393,6 @@ def test_check_skill_evolution_at_threshold(tmp_path):
     for _ in range(5):
         track_error_frequency(tmp_path, "website-build", "timeout_error")
     result = check_skill_evolution(tmp_path, "website-build", "timeout_error", threshold=5)
-    assert result is not None
     assert isinstance(result, SkillCandidate)
     assert result.occurrence_count >= 5
     assert result.status == SkillCandidateStatus.DRAFT
@@ -402,7 +403,7 @@ def test_check_skill_evolution_creates_file(tmp_path):
     for _ in range(5):
         track_error_frequency(tmp_path, "website-build", "schema_mismatch")
     result = check_skill_evolution(tmp_path, "website-build", "schema_mismatch", threshold=5)
-    assert result is not None
+    assert isinstance(result, SkillCandidate)
     assert Path(result.candidate_path).exists()
 
 
@@ -444,7 +445,7 @@ def test_invalidate_stale_cache(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_prime_lessons_sets_mem0_context(tmp_path, monkeypatch):
+def test_prime_lessons_sets_mem0_context(tmp_path):
     """prime_lessons sets CLAWPIPE_MEM0_CONTEXT env var with Mem0 search results."""
     pipeline_type = "website-build"
     run_dir = tmp_path / "run-001"
@@ -453,9 +454,6 @@ def test_prime_lessons_sets_mem0_context(tmp_path, monkeypatch):
         log_file,
         [_stage_failed_event("run-001", "build", "external", "connection refused")],
     )
-
-    monkeypatch.delenv("CLAWPIPE_PRIOR_FAILURES", raising=False)
-    monkeypatch.delenv("CLAWPIPE_MEM0_CONTEXT", raising=False)
 
     # Mock Mem0 search_lessons to return results via _try_read_mem0_context
     mock_results = [
@@ -479,3 +477,231 @@ def test_prime_lessons_sets_mem0_context(tmp_path, monkeypatch):
     parsed = json.loads(mem0_ctx)
     assert isinstance(parsed, list)
     assert len(parsed) == 2
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0: measure_priming_effectiveness
+# ---------------------------------------------------------------------------
+
+
+def _write_state_yaml(run_dir: Path, pipeline_name: str, status: str, primed: bool) -> None:
+    """Write a minimal state.yaml file for a run."""
+    import yaml
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    state = {
+        "pipeline_name": pipeline_name,
+        "status": status,
+        "args": {},
+    }
+    if primed:
+        state["args"]["CLAWPIPE_PRIOR_FAILURES"] = '[{"error_signature": "test"}]'
+    (run_dir / "state.yaml").write_text(yaml.dump(state))
+
+
+def test_measure_priming_effectiveness_mixed_runs(tmp_path):
+    """Mixed primed/unprimed runs compute correct failure rates."""
+    # 3 primed runs: 1 failed
+    _write_state_yaml(tmp_path / "run-001", "website-build", "completed", primed=True)
+    _write_state_yaml(tmp_path / "run-002", "website-build", "failed", primed=True)
+    _write_state_yaml(tmp_path / "run-003", "website-build", "completed", primed=True)
+
+    # 2 unprimed runs: 1 failed
+    _write_state_yaml(tmp_path / "run-004", "website-build", "completed", primed=False)
+    _write_state_yaml(tmp_path / "run-005", "website-build", "failed", primed=False)
+
+    result = measure_priming_effectiveness(tmp_path, "website-build")
+
+    assert isinstance(result, PrimingEffectiveness)
+    assert result.primed_runs == 3
+    assert result.unprimed_runs == 2
+    # primed failure rate = 1/3 ≈ 0.3333
+    assert abs(result.primed_failure_rate - 1 / 3) < 0.01
+    # unprimed failure rate = 1/2 = 0.5
+    assert abs(result.unprimed_failure_rate - 0.5) < 0.01
+
+
+def test_measure_priming_effectiveness_zero_runs(tmp_path):
+    """Empty runs dir returns neutral result with zero counts."""
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+
+    result = measure_priming_effectiveness(empty_dir, "website-build")
+
+    assert result.primed_runs == 0
+    assert result.unprimed_runs == 0
+    assert result.primed_failure_rate == 0.0
+    assert result.unprimed_failure_rate == 0.0
+    assert result.improvement_pct == 0.0
+
+
+def test_measure_priming_effectiveness_nonexistent_dir(tmp_path):
+    """Non-existent runs dir returns neutral result."""
+    result = measure_priming_effectiveness(tmp_path / "does-not-exist", "website-build")
+
+    assert result.primed_runs == 0
+    assert result.unprimed_runs == 0
+
+
+def test_measure_priming_effectiveness_filters_by_type(tmp_path):
+    """Only runs matching the pipeline_type are included."""
+    _write_state_yaml(tmp_path / "run-001", "website-build", "completed", primed=True)
+    _write_state_yaml(tmp_path / "run-002", "campaign-send", "failed", primed=True)
+
+    result = measure_priming_effectiveness(tmp_path, "website-build")
+
+    assert result.primed_runs == 1
+    assert result.unprimed_runs == 0
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0: mine_event_log
+# ---------------------------------------------------------------------------
+
+
+def test_mine_event_log_finds_recurring_patterns(tmp_path):
+    """Signatures with count >= 3 are returned as candidate patterns."""
+    log_file = tmp_path / "pipeline.jsonl"
+    events = (
+        [_stage_failed_event("r", "build", "external", "connection refused")] * 5
+        + [_stage_failed_event("r", "deploy", "data", "file missing")] * 3
+        + [_stage_failed_event("r", "qa", "validation", "schema error")] * 2  # below threshold
+    )
+    _write_jsonl(log_file, events)
+
+    patterns = mine_event_log(log_file)
+
+    assert len(patterns) == 2
+    assert patterns[0]["count"] >= patterns[1]["count"]  # sorted descending
+    assert all(p["count"] >= 3 for p in patterns)
+
+
+def test_mine_event_log_empty_file(tmp_path):
+    """Empty log returns no patterns."""
+    log_file = tmp_path / "pipeline.jsonl"
+    _write_jsonl(log_file, [])
+
+    patterns = mine_event_log(log_file)
+
+    assert patterns == []
+
+
+def test_mine_event_log_no_recurring(tmp_path):
+    """All unique errors (count < 3) returns empty list."""
+    log_file = tmp_path / "pipeline.jsonl"
+    # Use genuinely distinct error messages that remain distinct after normalization
+    distinct_errors = [
+        "connection refused by server",
+        "schema validation failed for input",
+        "permission denied on write",
+        "timeout waiting for response",
+        "file not found in output",
+    ]
+    events = [
+        _stage_failed_event("r", f"s{i}", "external", err)
+        for i, err in enumerate(distinct_errors)
+    ]
+    _write_jsonl(log_file, events)
+
+    patterns = mine_event_log(log_file)
+
+    assert patterns == []
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0: transform_to_principle
+# ---------------------------------------------------------------------------
+
+
+def test_transform_to_principle_generates_string():
+    """A recurring error pattern produces a principle with expected fields."""
+    pattern = {
+        "error_signature": "connection_refused_at_port_N",
+        "stage": "build",
+        "pipeline_type": "website-build",
+        "failure_class": "external",
+        "count": 10,
+    }
+
+    result = transform_to_principle(pattern)
+
+    assert "principle" in result
+    assert "confidence" in result
+    assert "source_count" in result
+    assert isinstance(result["principle"], str)
+    assert "connection_refused_at_port_N" in result["principle"]
+    assert "build" in result["principle"]
+    assert "retry" in result["principle"]  # external -> retry suggestion
+    assert result["confidence"] == 0.75  # count=10 -> 0.75
+    assert result["source_count"] == 10
+
+
+def test_transform_to_principle_low_count():
+    """Low occurrence count yields lower confidence."""
+    pattern = {
+        "error_signature": "timeout_N",
+        "stage": "deploy",
+        "failure_class": "rate_limit",
+        "count": 3,
+    }
+
+    result = transform_to_principle(pattern)
+
+    assert result["confidence"] == 0.3
+    assert "throttling" in result["principle"]  # rate_limit -> throttling
+
+
+def test_transform_to_principle_unknown_failure_class():
+    """Unknown failure class gets a generic suggested action."""
+    pattern = {
+        "error_signature": "weird_error",
+        "stage": "custom",
+        "failure_class": "unknown_class",
+        "count": 5,
+    }
+
+    result = transform_to_principle(pattern)
+
+    assert "investigate" in result["principle"]
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0: priming effectiveness integration test with real state files
+# ---------------------------------------------------------------------------
+
+
+def test_measure_priming_effectiveness_with_real_states(tmp_path):
+    """Create real state files and measure priming effectiveness.
+
+    4 runs: 2 primed (1 fail), 2 unprimed (2 fail).
+    Expected: primed_failure_rate=0.5, unprimed_failure_rate=1.0.
+    """
+    import yaml
+
+    run_data = [
+        # (primed, failed)
+        (True, False),
+        (True, True),
+        (False, True),
+        (False, True),
+    ]
+
+    for i, (primed, failed) in enumerate(run_data):
+        run_dir = tmp_path / f"run-{i:03d}"
+        run_dir.mkdir()
+        state = {
+            "pipeline_id": f"run-{i:03d}",
+            "pipeline_name": "test-pipeline",
+            "status": "failed" if failed else "completed",
+            "stages": [{"name": "s1", "status": "failed" if failed else "completed"}],
+            "args": {"CLAWPIPE_PRIOR_FAILURES": "[]"} if primed else {},
+        }
+        (run_dir / "state.yaml").write_text(yaml.dump(state))
+
+    result = measure_priming_effectiveness(tmp_path, "test-pipeline")
+    assert result.primed_runs == 2
+    assert result.unprimed_runs == 2
+    assert result.primed_failure_rate == 0.5
+    assert result.unprimed_failure_rate == 1.0
+    # Improvement: unprimed (1.0) - primed (0.5) = 0.5 -> 50% improvement
+    assert result.improvement_pct == 50.0

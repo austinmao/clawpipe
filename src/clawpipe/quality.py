@@ -84,6 +84,14 @@ def compute_quality_score(
     # --- speed ---
     speed = _compute_speed(stage_results)
 
+    # --- v0.5.0: RAG hit-rate boost ---
+    # If the run_state has rag_retrievals, compute hit rate and boost feedback
+    rag_retrievals = _extract_rag_retrievals(stage_results)
+    if rag_retrievals is not None:
+        rag_hit_rate = _compute_rag_hit_rate(rag_retrievals, stage_results)
+        if rag_hit_rate > 0:
+            feedback = min(1.0, feedback + 0.1)
+
     composite = _weighted_composite(confidence, cost, completeness, feedback, speed, cfg)
 
     return QualityScore(
@@ -203,6 +211,42 @@ def _compute_speed(stage_results: list[dict[str, Any]]) -> float:
 
     raw = 1.0 - (total_duration / budget)
     return max(0.0, min(1.0, raw))
+
+
+def _extract_rag_retrievals(stage_results: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Extract rag_retrievals from stage results if present.
+
+    Looks for a __run_state__ dict with rag_retrievals key in the last
+    stage result, or for per-stage rag_chunks counts.
+    Returns None if no RAG data is found.
+    """
+    # Check if any stage_result carries rag_retrievals metadata
+    rag_data: list[dict[str, Any]] = []
+    for sr in stage_results:
+        if sr.get("rag_chunks") is not None and sr["rag_chunks"] > 0:
+            rag_data.append({"stage": sr.get("name", ""), "chunks": sr["rag_chunks"]})
+        elif sr.get("rag_sources"):
+            rag_data.append({"stage": sr.get("name", ""), "chunks": 0})
+    return rag_data if rag_data else None
+
+
+def _compute_rag_hit_rate(
+    rag_retrievals: list[dict[str, Any]],
+    stage_results: list[dict[str, Any]],
+) -> float:
+    """Compute the fraction of RAG-sourced stages that returned chunks.
+
+    rag_hit_rate = stages_with_chunks / total_stages_with_rag_sources.
+    Returns 0.0 if no stages have RAG sources.
+    """
+    # Count stages that had RAG sources configured
+    stages_with_sources = len(rag_retrievals)
+    if stages_with_sources == 0:
+        return 0.0
+    stages_with_chunks = sum(
+        1 for r in rag_retrievals if r.get("chunks", 0) > 0
+    )
+    return stages_with_chunks / stages_with_sources
 
 
 def _weighted_composite(

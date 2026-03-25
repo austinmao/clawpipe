@@ -1,0 +1,19 @@
+pipeline:
+  name: test-agent-dispatch
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 0
+  backoff: none
+stages:
+  - name: generate-copy
+    type: agent_dispatch
+    agent_id: copywriter
+    command: echo "fallback output"
+  - name: review
+    command: echo "reviewed"
+    depends_on:
+      - generate-copy
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"

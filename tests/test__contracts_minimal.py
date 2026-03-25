@@ -223,10 +223,10 @@ class TestContractErrorHandling:
         # The exception should mention both missing files
         err_str = str(exc_info.value)
         assert "missing-a.yaml" in err_str or "missing-b.yaml" in err_str
-        # Both violations should be collected
+        # Both violations must be collected in the .violations attribute.
         violation = exc_info.value
-        if hasattr(violation, "violations"):
-            assert len(violation.violations) == 2
+        assert hasattr(violation, "violations"), "ContractViolation should have 'violations' attribute"
+        assert len(violation.violations) == 2
 
 
 # ---------------------------------------------------------------------------

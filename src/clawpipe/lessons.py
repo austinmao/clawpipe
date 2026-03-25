@@ -3,17 +3,19 @@
 v0.1.0: extract_lessons, prime_lessons, normalize_error_signature, _try_write_to_mem0
 v0.2.0: evaluate_with_llm_judge, track_error_frequency, check_skill_evolution,
         invalidate_stale_cache, prime_lessons upgraded with Mem0 retrieval
+v0.5.0: measure_priming_effectiveness, mine_event_log, transform_to_principle
 """
 
 import json
 import os
 import re
 import subprocess
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from clawpipe.models import SkillCandidate, SkillCandidateStatus, SkillCandidateType
+from clawpipe.models import LessonType, PrimingEffectiveness, SkillCandidate, SkillCandidateStatus, SkillCandidateType
 
 
 # MemoryClient is imported from mem0 if available; tests patch this symbol.
@@ -309,6 +311,31 @@ def evaluate_with_llm_judge(
 # ---------------------------------------------------------------------------
 
 
+def classify_lesson_type(error_content: str) -> LessonType:
+    """Classify an error string into a LessonType category.
+
+    Classification rules (first match wins):
+    - Contains "timeout" or "connection": PERFORMANCE
+    - Contains "permission" or "denied": CONSTRAINT
+    - Contains "not found" or "missing": DEPENDENCY
+    - Contains "schema" or "validation": CONFIGURATION
+    - Contains "error" or "exception": ERROR
+    - Default: PATTERN
+    """
+    lower = error_content.lower()
+    if "timeout" in lower or "connection" in lower:
+        return LessonType.PERFORMANCE
+    if "permission" in lower or "denied" in lower:
+        return LessonType.CONSTRAINT
+    if "not found" in lower or "missing" in lower:
+        return LessonType.DEPENDENCY
+    if "schema" in lower or "validation" in lower:
+        return LessonType.CONFIGURATION
+    if "error" in lower or "exception" in lower:
+        return LessonType.ERROR
+    return LessonType.PATTERN
+
+
 def track_error_frequency(
     lessons_dir: Path,
     pipeline_type: str,
@@ -316,18 +343,23 @@ def track_error_frequency(
 ) -> int:
     """Track error frequency by appending to error-frequency.jsonl.
 
-    Appends a new entry: {"signature": sig, "pipeline_type": type, "ts": isoformat}
+    Appends a new entry with auto-classified lesson_type:
+        {"signature": sig, "pipeline_type": type, "ts": isoformat, "lesson_type": type}
     Returns the total count of this signature for this pipeline_type.
     """
     lessons_dir = Path(lessons_dir)
     freq_file = lessons_dir / "error-frequency.jsonl"
     lessons_dir.mkdir(parents=True, exist_ok=True)
 
+    # Auto-classify lesson type from error signature
+    lesson_type = classify_lesson_type(error_signature)
+
     # Append new entry
     entry = {
         "signature": error_signature,
         "pipeline_type": pipeline_type,
         "ts": datetime.now(tz=timezone.utc).isoformat(),
+        "lesson_type": lesson_type.value,
     }
     with freq_file.open("a") as f:
         f.write(json.dumps(entry) + "\n")
@@ -519,3 +551,187 @@ def _try_read_mem0_context(pipeline_type: str) -> Optional[str]:
     except (ImportError, Exception):
         pass
     return None
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0: Priming effectiveness measurement
+# ---------------------------------------------------------------------------
+
+
+def measure_priming_effectiveness(
+    runs_dir: Path,
+    pipeline_type: str,
+) -> PrimingEffectiveness:
+    """Measure whether failure-priming improves pipeline outcomes.
+
+    Scans run directories under *runs_dir* for ``state.yaml`` files whose
+    ``pipeline_name`` matches *pipeline_type*.  Each run is classified as
+    *primed* if its ``args`` dict contains ``CLAWPIPE_PRIOR_FAILURES`` or
+    if the env var was set at run time (recorded in state).
+
+    Returns a :class:`PrimingEffectiveness` model comparing failure rates
+    of primed vs. unprimed runs.
+    """
+    import yaml
+
+    runs_dir = Path(runs_dir)
+    primed_total = 0
+    primed_failed = 0
+    unprimed_total = 0
+    unprimed_failed = 0
+
+    if not runs_dir.exists():
+        return PrimingEffectiveness(pipeline_type=pipeline_type)
+
+    for run_dir in sorted(runs_dir.iterdir()):
+        if not run_dir.is_dir():
+            continue
+        state_file = run_dir / "state.yaml"
+        if not state_file.exists():
+            continue
+
+        try:
+            state = yaml.safe_load(state_file.read_text())
+        except Exception:
+            continue
+
+        if not isinstance(state, dict):
+            continue
+
+        if state.get("pipeline_name") != pipeline_type:
+            continue
+
+        # Determine if this run was primed
+        args = state.get("args", {})
+        is_primed = bool(args.get("CLAWPIPE_PRIOR_FAILURES"))
+        is_failed = state.get("status") == "failed"
+
+        if is_primed:
+            primed_total += 1
+            if is_failed:
+                primed_failed += 1
+        else:
+            unprimed_total += 1
+            if is_failed:
+                unprimed_failed += 1
+
+    primed_rate = (primed_failed / primed_total) if primed_total > 0 else 0.0
+    unprimed_rate = (unprimed_failed / unprimed_total) if unprimed_total > 0 else 0.0
+    improvement = (unprimed_rate - primed_rate) * 100.0 if (primed_total + unprimed_total) > 0 else 0.0
+
+    return PrimingEffectiveness(
+        pipeline_type=pipeline_type,
+        primed_failure_rate=round(primed_rate, 4),
+        unprimed_failure_rate=round(unprimed_rate, 4),
+        improvement_pct=round(improvement, 2),
+        primed_runs=primed_total,
+        unprimed_runs=unprimed_total,
+    )
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0: Event log mining
+# ---------------------------------------------------------------------------
+
+
+def mine_event_log(log_path: Path) -> list[dict]:
+    """Mine a JSONL event log for recurring error patterns.
+
+    Groups ``stage_failed`` events by their normalized error signature.
+    Returns entries whose count >= 3 as candidate patterns, sorted by
+    descending count.
+    """
+    log_path = Path(log_path)
+    if not log_path.exists():
+        return []
+
+    sig_counter: Counter[str] = Counter()
+    sig_details: dict[str, dict] = {}
+
+    with log_path.open("r") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            if event.get("event") != "stage_failed":
+                continue
+
+            error = event.get("error", "")
+            sig = normalize_error_signature(error)
+            sig_counter[sig] += 1
+            sig_details[sig] = {
+                "error_signature": sig,
+                "stage": event.get("stage", ""),
+                "pipeline_type": event.get("pipeline_type", ""),
+                "failure_class": event.get("failure_class", ""),
+            }
+
+    results = []
+    for sig, count in sig_counter.most_common():
+        if count < 3:
+            break
+        entry = dict(sig_details[sig])
+        entry["count"] = count
+        results.append(entry)
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0: Pattern-to-principle transformation
+# ---------------------------------------------------------------------------
+
+
+def transform_to_principle(pattern: dict) -> dict:
+    """Convert a recurring error pattern into an actionable principle.
+
+    Args:
+        pattern: Dict with at least ``error_signature``, ``count``, and
+            optionally ``stage``, ``pipeline_type``, ``failure_class``.
+
+    Returns:
+        Dict with ``principle`` (str), ``confidence`` (float 0-1), and
+        ``source_count`` (int).
+    """
+    sig = pattern.get("error_signature", "unknown")
+    stage = pattern.get("stage", "unknown")
+    failure_class = pattern.get("failure_class", "")
+    count = pattern.get("count", 0)
+
+    # Build suggested action based on failure class
+    action_map = {
+        "external": "add a retry with exponential backoff",
+        "rate_limit": "implement rate-limit throttling or request batching",
+        "validation": "add pre-stage input validation or schema enforcement",
+        "data": "verify data availability and format before processing",
+        "permissions": "check file/API permissions during pre-flight",
+        "content": "add content quality checks before proceeding",
+        "engineering": "review the implementation for logical errors",
+    }
+    suggested_action = action_map.get(failure_class, "investigate and add a defensive check")
+
+    principle = (
+        f"When '{sig}' occurs in {stage} stages, "
+        f"consider: {suggested_action}"
+    )
+
+    # Confidence scales with occurrence count (5->0.5, 10->0.75, 20+->0.9)
+    if count >= 20:
+        confidence = 0.9
+    elif count >= 10:
+        confidence = 0.75
+    elif count >= 5:
+        confidence = 0.5
+    else:
+        confidence = 0.3
+
+    return {
+        "principle": principle,
+        "confidence": confidence,
+        "source_count": count,
+    }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import os
 import re
@@ -16,17 +17,22 @@ import yaml
 
 from clawpipe.config import load_config
 from clawpipe.contracts import ContractViolation, run_contract_assertions
+from clawpipe.dag import compute_execution_waves
 from clawpipe.event_log import emit_event
+from clawpipe.guardrails import evaluate_all_guardrails
+from clawpipe.integrations.opik import emit_pipeline_trace, emit_stage_span
 from clawpipe.models import (
     Envelope,
     EnvelopeStatus,
     FailureClass,
+    GuardrailOnFail,
+    GuardrailScope,
     PipelineConfig,
     StageStatus,
     StageType,
 )
 from clawpipe.retry import calculate_backoff, classify_failure, is_retryable, retry_allowed
-from clawpipe.stage import StageResult, execute_stage
+from clawpipe.stage import StageResult, dispatch_agent, execute_stage
 from clawpipe.state import InvalidTransitionError, load_state, save_state
 from clawpipe.validation import ValidationError, validate_input
 
@@ -492,15 +498,107 @@ class PipelineRunner:
         """Core execution loop — runs stages in dependency order."""
         start_time = time.monotonic()
         total_retries = 0
+        opik_stage_spans: list[dict] = []
+
+        # Initialize message bus for typed inter-stage messaging (v0.4.1)
+        try:
+            from clawpipe.protocol import MessageBus
+            self._message_bus = MessageBus(log_path=log_path)
+        except Exception:
+            self._message_bus = None  # type: ignore[assignment]
+
+        # Publish Agent Card at pipeline start (v0.5.1 — Pattern 15)
+        try:
+            from clawpipe.agent_card import get_agent_card
+            emit_event(log_path, "agent_card_published", pipeline_id=pipeline_id,
+                      **{k: v for k, v in get_agent_card().items() if isinstance(v, (str, int, float, bool))})
+        except Exception:
+            pass
 
         # Build a stage config map for easy lookup
         stage_cfg_map = {s.name: s for s in config.stages}
+
+        # --- US1: Pre-run guardrails evaluation ---
+        try:
+            if config.guardrails:
+                guardrail_context = {
+                    "stage_count": len(config.stages),
+                    **state.get("args", {}),
+                }
+                guardrail_results = evaluate_all_guardrails(
+                    config.guardrails, guardrail_context, GuardrailScope.PRE_RUN,
+                )
+                state["guardrails_checked"] = guardrail_results
+                save_state(state, state_path)
+
+                for result in guardrail_results:
+                    if not result["passed"]:
+                        on_fail = result["on_fail"]
+                        if on_fail == GuardrailOnFail.BLOCK.value:
+                            emit_event(
+                                log_path, "guardrail_blocked",
+                                pipeline_id=pipeline_id,
+                                guardrail=result["name"],
+                                check=result["check"],
+                            )
+                            return _make_envelope(
+                                EnvelopeStatus.FAILED.value, pipeline_id,
+                                failure_class=FailureClass.VALIDATION.value,
+                                error=f"GUARDRAIL_BLOCKED: {result['name']}",
+                                resumable=False,
+                                guardrails_checked=guardrail_results,
+                            )
+                        elif on_fail == GuardrailOnFail.REQUIRE_APPROVAL.value:
+                            emit_event(
+                                log_path, "guardrail_requires_approval",
+                                pipeline_id=pipeline_id,
+                                guardrail=result["name"],
+                                check=result["check"],
+                            )
+                            return _make_envelope(
+                                EnvelopeStatus.NEEDS_APPROVAL.value, pipeline_id,
+                                stage="guardrail",
+                                resumeToken=f"rt_{secrets.token_hex(8)}",
+                                preview=f"Guardrail '{result['name']}' requires approval: {result['check']}",
+                                options=["approve", "reject"],
+                                guardrails_checked=guardrail_results,
+                            )
+                        else:
+                            # warn — emit event and continue
+                            emit_event(
+                                log_path, "guardrail_checked",
+                                pipeline_id=pipeline_id,
+                                guardrail=result["name"],
+                                passed=False,
+                            )
+                    else:
+                        emit_event(
+                            log_path, "guardrail_checked",
+                            pipeline_id=pipeline_id,
+                            guardrail=result["name"],
+                            passed=True,
+                        )
+        except Exception:
+            # Guardrail evaluation itself failed — treat as warn, continue
+            pass
+
+        # --- US3: Compute DAG execution waves ---
+        try:
+            execution_waves = compute_execution_waves(config.stages)
+            state["execution_waves"] = [
+                {"wave_index": w.wave_index, "stage_names": w.stage_names,
+                 "dispatch_mode": w.dispatch_mode.value}
+                for w in execution_waves
+            ]
+            save_state(state, state_path)
+        except Exception:
+            execution_waves = None
 
         while True:
             # Get current stage statuses
             stage_statuses = {s["name"]: s["status"] for s in state["stages"]}
 
-            # Find next runnable stage
+            # Find ALL runnable stages (US3: wave-based dispatch)
             runnable = []
             for stage_cfg in config.stages:
                 st = stage_statuses.get(stage_cfg.name, "pending")
@@ -542,6 +640,24 @@ class PipelineRunner:
                     state["completed_at"] = _now_iso()
                     save_state(state, state_path)
                     emit_event(log_path, "pipeline_completed", pipeline_id=pipeline_id)
+
+                    # US2: Emit Opik pipeline trace on completion
+                    try:
+                        pipeline_name_for_opik = (
+                            config.pipeline["name"]
+                            if isinstance(config.pipeline, dict)
+                            else config.pipeline.name
+                        )
+                        composite_score = None
+                        emit_pipeline_trace(
+                            pipeline_id, pipeline_name_for_opik,
+                            opik_stage_spans,
+                            composite_quality_score=composite_score,
+                            stage_count=len(config.stages),
+                        )
+                    except Exception:
+                        emit_event(log_path, "opik_unavailable",
+                                  pipeline_id=pipeline_id, context="pipeline_trace")
 
                     # Extract lessons
                     lessons_count = 0
@@ -636,6 +752,31 @@ class PipelineRunner:
                     except Exception:
                         pass
 
+                    # Post-run learning: mine event log + extract principles (v0.5.1)
+                    try:
+                        from clawpipe.lessons import mine_event_log, transform_to_principle
+                        patterns = mine_event_log(log_path)
+                        for _pat in patterns:
+                            principle = transform_to_principle(_pat)
+                            emit_event(log_path, "principle_extracted",
+                                      pipeline_id=pipeline_id,
+                                      principle=principle.get("principle", ""),
+                                      confidence=principle.get("confidence", 0.0))
+                    except Exception:
+                        pass
+
+                    # Post-run exploration: extract discovery triggers (v0.5.1)
+                    try:
+                        from clawpipe.exploration import extract_discovery_triggers
+                        triggers = extract_discovery_triggers(log_path, threshold=3)
+                        for _trig in triggers:
+                            emit_event(log_path, "discovery_trigger",
+                                      pipeline_id=pipeline_id,
+                                      error_signature=_trig.get("error_signature", ""),
+                                      count=_trig.get("count", 0))
+                    except Exception:
+                        pass
+
                     # Mandatory audit logging (v0.3.0 T064)
                     audit_entry_path = None
                     try:
@@ -674,16 +815,185 @@ class PipelineRunner:
                     # (e.g. waiting for a dep that failed)
                     break
 
-            # Execute next runnable stage
-            stage_cfg = runnable[0]
+            # --- US3: Wave dispatch — if multiple runnable command stages, run in parallel ---
+            # Filter out stages whose conditions are not met first
+            runnable_filtered = []
+            for rc in runnable:
+                if not self._condition_satisfied(rc, state["stages"]):
+                    self._update_stage_status(state, rc.name, "skipped",
+                                              state_path=state_path)
+                    emit_event(log_path, "stage_skipped", stage=rc.name,
+                              reason="condition_not_met")
+                else:
+                    runnable_filtered.append(rc)
 
-            # Check condition
-            if not self._condition_satisfied(stage_cfg, state["stages"]):
-                self._update_stage_status(state, stage_cfg.name, "skipped",
-                                          state_path=state_path)
-                emit_event(log_path, "stage_skipped", stage=stage_cfg.name,
-                          reason="condition_not_met")
+            if not runnable_filtered:
                 continue
+
+            # Parallel execution for multiple command stages in the same wave
+            command_stages = [
+                s for s in runnable_filtered
+                if (not s.type or s.type.value == "command") and s.type != StageType.REFLECTION
+            ]
+            non_command_stages = [
+                s for s in runnable_filtered if s not in command_stages
+            ]
+
+            if len(command_stages) > 1:
+                # Emit wave_dispatched event
+                emit_event(
+                    log_path, "wave_dispatched",
+                    pipeline_id=pipeline_id,
+                    stage_names=[s.name for s in command_stages],
+                )
+
+                def _run_one_command_stage(sc):
+                    """Execute a single command stage with full retry logic. Returns (stage_name, success, span_data)."""
+                    stage_state_local = next(s for s in state["stages"] if s["name"] == sc.name)
+                    max_retries_local = stage_state_local.get("max_retries", 0)
+                    timeout_local = stage_state_local.get("timeout", 300)
+                    backoff_local = stage_state_local.get("backoff", "none")
+
+                    # Input validation
+                    if sc.input_schema:
+                        input_data_path = str(run_dir / "input.json")
+                        input_file = Path(input_data_path)
+                        if input_file.exists():
+                            try:
+                                validate_input(input_data_path, sc.input_schema)
+                            except (ValidationError, FileNotFoundError, ValueError) as e:
+                                return (sc.name, False, {"failure_class": FailureClass.VALIDATION.value, "error": str(e)})
+
+                    # Build pipeline context env for parallel stages
+                    _par_env: dict[str, str] = {
+                        "CLAWPIPE_PIPELINE_ID": pipeline_id,
+                        "CLAWPIPE_RUN_DIR": str(run_dir),
+                    }
+                    for pk, pv in paths.items():
+                        _par_env[f"CLAWPIPE_{pk.upper()}"] = str(pv)
+                    for ak, av in (state.get("args") or {}).items():
+                        _par_env[f"CLAWPIPE_{ak.upper()}"] = str(av)
+
+                    attempt_local = 0
+                    while True:
+                        attempt_local += 1
+                        stage_start = time.monotonic()
+                        result = execute_stage(
+                            name=sc.name,
+                            command=sc.command or "",
+                            timeout=timeout_local,
+                            attempt=attempt_local,
+                            cwd=str(run_dir.parent.parent),
+                            env=_par_env,
+                        )
+                        stage_duration = time.monotonic() - stage_start
+
+                        if result.success:
+                            # Output contract enforcement
+                            if sc.output_contract:
+                                contract_context = {
+                                    "artifacts": str(run_dir / "artifacts"),
+                                    "base": str(run_dir),
+                                }
+                                try:
+                                    run_contract_assertions(sc.output_contract, contract_context)
+                                except ContractViolation as e:
+                                    return (sc.name, False, {"failure_class": FailureClass.CONTENT.value, "error": str(e)})
+
+                            span_data = {
+                                "stage_name": sc.name,
+                                "duration_s": result.duration_s or stage_duration,
+                                "model_used": None,
+                                "failure_class": None,
+                            }
+                            return (sc.name, True, span_data)
+                        else:
+                            failure_class = classify_failure(result.exit_code, result.stderr)
+                            retryable = retry_allowed(failure_class, attempt_local, max_retries_local)
+                            if retryable:
+                                wait = calculate_backoff(backoff_local, attempt_local)
+                                if wait > 0:
+                                    time.sleep(wait)
+                                continue
+                            else:
+                                span_data = {
+                                    "stage_name": sc.name,
+                                    "duration_s": result.duration_s or stage_duration,
+                                    "model_used": None,
+                                    "failure_class": failure_class,
+                                }
+                                return (sc.name, False, {
+                                    "failure_class": failure_class,
+                                    "error": result.stderr.strip() or result.stdout.strip(),
+                                    "span_data": span_data,
+                                })
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(command_stages)) as executor:
+                    futures = {
+                        executor.submit(_run_one_command_stage, sc): sc
+                        for sc in command_stages
+                    }
+                    for future in concurrent.futures.as_completed(futures):
+                        stage_name, success, data = future.result()
+                        if success:
+                            self._update_stage_status(state, stage_name, "completed",
+                                                      state_path=state_path)
+                            emit_event(log_path, "stage_completed", stage=stage_name,
+                                      duration_s=data.get("duration_s"))
+                            # US2: Opik span for successful stage
+                            try:
+                                span_info = {
+                                    "stage_name": stage_name,
+                                    "duration_s": data.get("duration_s"),
+                                    "model_used": data.get("model_used"),
+                                    "failure_class": None,
+                                }
+                                opik_stage_spans.append(span_info)
+                                emit_stage_span(
+                                    pipeline_id, stage_name,
+                                    model_used=data.get("model_used"),
+                                    duration_s=data.get("duration_s"),
+                                )
+                            except Exception:
+                                emit_event(log_path, "opik_unavailable",
+                                          pipeline_id=pipeline_id, stage=stage_name)
+                        else:
+                            fc = data.get("failure_class", FailureClass.CONTENT.value)
+                            err = data.get("error", "Stage failed")
+                            self._update_stage_status(
+                                state, stage_name, "failed",
+                                extra={"failure_class": fc, "error": err},
+                                state_path=state_path,
+                            )
+                            emit_event(log_path, "stage_failed", stage=stage_name,
+                                      failure_class=fc, error=err)
+                            # US2: Opik span for failed stage
+                            span_data = data.get("span_data", {})
+                            try:
+                                span_info = {
+                                    "stage_name": stage_name,
+                                    "duration_s": span_data.get("duration_s"),
+                                    "model_used": span_data.get("model_used"),
+                                    "failure_class": fc,
+                                }
+                                opik_stage_spans.append(span_info)
+                                emit_stage_span(
+                                    pipeline_id, stage_name,
+                                    failure_class=fc,
+                                    duration_s=span_data.get("duration_s"),
+                                )
+                            except Exception:
+                                emit_event(log_path, "opik_unavailable",
+                                          pipeline_id=pipeline_id, stage=stage_name)
+
+                # Process any non-command stages sequentially after parallel wave
+                if non_command_stages:
+                    runnable_filtered = non_command_stages
+                else:
+                    continue
+
+            # Sequential execution path (single runnable or non-command stages)
+            stage_cfg = runnable_filtered[0]
 
             # BEADS pre-stage hook (v0.2.0 T065)
             if stage_cfg.beads_dependency:
@@ -743,6 +1053,17 @@ class PipelineRunner:
 
             # Reflection stage (v0.2.0 T017)
             if stage_cfg.type == StageType.REFLECTION and stage_cfg.reflection:
+                # Adversarial isolation invariant (v0.5.1 — Pattern 15/MetaSwarm)
+                # Reflection stages with adversarial_review get an isolated message bus
+                _original_bus = None
+                if stage_cfg.adversarial_review and hasattr(self, '_message_bus') and self._message_bus:
+                    try:
+                        from clawpipe.protocol import create_isolated_bus
+                        _original_bus = self._message_bus
+                        self._message_bus = create_isolated_bus(log_path=log_path)
+                    except Exception:
+                        pass
+
                 try:
                     from clawpipe.reflection import run_reflection_loop
                     self._update_stage_status(state, stage_cfg.name, "running",
@@ -804,6 +1125,96 @@ class PipelineRunner:
                     )
                     emit_event(log_path, "stage_failed", stage=stage_cfg.name,
                               failure_class=FailureClass.ENGINEERING.value,
+                              error=str(e))
+                finally:
+                    # Restore original message bus after adversarial isolation (v0.5.1)
+                    if _original_bus is not None:
+                        self._message_bus = _original_bus
+                continue
+
+            # Agent dispatch stage (v0.5.0 US3)
+            if stage_cfg.type == StageType.AGENT_DISPATCH:
+                agent_id = stage_cfg.agent_id or stage_cfg.agent or stage_cfg.name
+                self._update_stage_status(state, stage_cfg.name, "running",
+                                          state_path=state_path)
+                emit_event(log_path, "agent_dispatched", stage=stage_cfg.name,
+                          agent_id=agent_id, pipeline_id=pipeline_id)
+
+                try:
+                    gateway_url = os.environ.get(
+                        "CLAWPIPE_GATEWAY_URL", "http://localhost:18789"
+                    )
+                    agent_timeout = (
+                        stage_cfg.timeout
+                        or config.defaults.get("timeout", 300)
+                    )
+                    result = dispatch_agent(
+                        agent_id=agent_id,
+                        task=stage_cfg.command or f"Execute stage {stage_cfg.name}",
+                        pipeline_id=pipeline_id,
+                        timeout=agent_timeout,
+                        gateway_url=gateway_url,
+                    )
+                    self._update_stage_status(state, stage_cfg.name, "completed",
+                                              state_path=state_path)
+                    emit_event(log_path, "agent_completed", stage=stage_cfg.name,
+                              agent_id=agent_id,
+                              stdout=result.stdout, duration_s=result.duration_s)
+                except RuntimeError:
+                    # Fallback to command execution
+                    emit_event(log_path, "agent_fallback", stage=stage_cfg.name,
+                              agent_id=agent_id, pipeline_id=pipeline_id)
+                    fallback_cmd = stage_cfg.command or ""
+                    if fallback_cmd:
+                        fallback_timeout = (
+                            stage_cfg.timeout
+                            or config.defaults.get("timeout", 300)
+                        )
+                        result = execute_stage(
+                            name=stage_cfg.name,
+                            command=fallback_cmd,
+                            timeout=fallback_timeout,
+                            attempt=1,
+                            cwd=str(run_dir.parent.parent),
+                        )
+                        if result.success:
+                            self._update_stage_status(state, stage_cfg.name, "completed",
+                                                      state_path=state_path)
+                            emit_event(log_path, "stage_completed", stage=stage_cfg.name,
+                                      stdout=result.stdout, duration_s=result.duration_s)
+                        else:
+                            failure_class = classify_failure(result.exit_code, result.stderr)
+                            self._update_stage_status(
+                                state, stage_cfg.name, "failed",
+                                extra={"failure_class": failure_class,
+                                       "error": result.stderr.strip() or result.stdout.strip()},
+                                state_path=state_path,
+                            )
+                            emit_event(log_path, "stage_failed", stage=stage_cfg.name,
+                                      failure_class=failure_class, error=result.stderr)
+                    else:
+                        self._update_stage_status(
+                            state, stage_cfg.name, "failed",
+                            extra={"failure_class": FailureClass.EXTERNAL.value,
+                                   "error": "Agent dispatch failed and no fallback command"},
+                            state_path=state_path,
+                        )
+                        emit_event(log_path, "stage_failed", stage=stage_cfg.name,
+                                  failure_class=FailureClass.EXTERNAL.value,
+                                  error="Agent dispatch failed and no fallback command")
+                except Exception as e:
+                    # Timeout or other unexpected failure
+                    emit_event(log_path, "agent_timeout", stage=stage_cfg.name,
+                              agent_id=agent_id, pipeline_id=pipeline_id,
+                              error=str(e))
+                    self._update_stage_status(
+                        state, stage_cfg.name, "failed",
+                        extra={"failure_class": FailureClass.EXTERNAL.value,
+                               "error": f"Agent dispatch error: {e}"},
+                        state_path=state_path,
+                    )
+                    emit_event(log_path, "stage_failed", stage=stage_cfg.name,
+                              failure_class=FailureClass.EXTERNAL.value,
                               error=str(e))
                 continue
 
@@ -888,6 +1299,72 @@ class PipelineRunner:
                                   attempt=0)
                         continue
 
+            # RAG pre-stage retrieval (v0.4.1) + validation (v0.5.0)
+            rag_env: dict[str, str] = {}
+            if stage_cfg.rag_sources:
+                try:
+                    from clawpipe.integrations.rag import retrieve_context, validate_retrieval
+                    import json as _json
+                    _pname = config.pipeline["name"] if isinstance(config.pipeline, dict) else config.pipeline.name
+                    chunks = retrieve_context(
+                        stage_name=stage_cfg.name,
+                        pipeline_name=_pname,
+                        sources=stage_cfg.rag_sources,
+                        threshold=stage_cfg.rag_threshold,
+                        lessons_dir=run_dir.parent,
+                    )
+                    # v0.5.0: filter stale chunks
+                    pre_filter_count = len(chunks)
+                    chunks = validate_retrieval(chunks)
+                    stale_count = pre_filter_count - len(chunks)
+                    emit_event(log_path, "rag_validated", stage=stage_cfg.name,
+                              fresh_count=len(chunks), pipeline_id=pipeline_id)
+                    if stale_count > 0:
+                        emit_event(log_path, "rag_stale_filtered", stage=stage_cfg.name,
+                                  stale_count=stale_count, pipeline_id=pipeline_id)
+                    if chunks:
+                        rag_env["CLAWPIPE_RAG_CONTEXT"] = _json.dumps(
+                            [c.model_dump(mode="json") for c in chunks]
+                        )
+                        emit_event(log_path, "rag_retrieved", stage=stage_cfg.name,
+                                  chunk_count=len(chunks), pipeline_id=pipeline_id)
+                        state.setdefault("rag_retrievals", []).append(
+                            {"stage": stage_cfg.name, "chunks": len(chunks)}
+                        )
+                    else:
+                        emit_event(log_path, "rag_empty", stage=stage_cfg.name,
+                                  pipeline_id=pipeline_id)
+                except Exception:
+                    pass
+
+            # Message injection pre-stage (v0.4.1)
+            msg_env: dict[str, str] = {}
+            if stage_cfg.subscribes and hasattr(self, '_message_bus'):
+                try:
+                    from clawpipe.protocol import inject_subscribed_messages
+                    msg_env = inject_subscribed_messages(self._message_bus, stage_cfg.subscribes)
+                    for _mt in stage_cfg.subscribes:
+                        _msgs = self._message_bus.get_messages(_mt)
+                        if _msgs:
+                            emit_event(log_path, "message_received", stage=stage_cfg.name,
+                                      message_type=_mt, count=len(_msgs), pipeline_id=pipeline_id)
+                except Exception:
+                    pass
+
+            # Merge env overrides — always include pipeline context vars
+            _pipeline_env: dict[str, str] = {
+                "CLAWPIPE_PIPELINE_ID": pipeline_id,
+                "CLAWPIPE_RUN_DIR": str(run_dir),
+                "CLAWPIPE_CONFIG_PATH": str(self._config_path or ""),
+            }
+            # Add resolved path vars
+            for pk, pv in paths.items():
+                _pipeline_env[f"CLAWPIPE_{pk.upper()}"] = str(pv)
+            # Add args as env vars
+            for ak, av in (state.get("args") or {}).items():
+                _pipeline_env[f"CLAWPIPE_{ak.upper()}"] = str(av)
+            _combined_env = {**_pipeline_env, **rag_env, **msg_env}
+
             attempt = 0
             while True:
                 attempt += 1
@@ -895,13 +1372,41 @@ class PipelineRunner:
                                           state_path=state_path)
                 emit_event(log_path, "stage_started", stage=stage_cfg.name, attempt=attempt)
 
-                result = execute_stage(
-                    name=stage_cfg.name,
-                    command=stage_cfg.command or "",
-                    timeout=timeout,
-                    attempt=attempt,
-                    cwd=str(run_dir.parent.parent),  # repo root
+                # ReAct reasoning loop (v0.4.1)
+                _use_react = (
+                    (stage_cfg.reasoning_mode and stage_cfg.reasoning_mode.value == "react")
+                    or stage_cfg.react_config is not None
                 )
+                if _use_react:
+                    try:
+                        from clawpipe.reasoning import run_react_loop
+                        _max_iter = (stage_cfg.react_config or {}).get("max_iterations", 3)
+                        result = run_react_loop(
+                            stage_cfg=stage_cfg,
+                            run_dir=run_dir,
+                            log_path=log_path,
+                            pipeline_id=pipeline_id,
+                            cwd=str(run_dir.parent.parent),
+                            max_iterations=_max_iter,
+                        )
+                    except Exception as _react_err:
+                        result = execute_stage(
+                            name=stage_cfg.name,
+                            command=stage_cfg.command or "",
+                            timeout=timeout,
+                            attempt=attempt,
+                            cwd=str(run_dir.parent.parent),
+                            env=_combined_env,
+                        )
+                else:
+                    result = execute_stage(
+                        name=stage_cfg.name,
+                        command=stage_cfg.command or "",
+                        timeout=timeout,
+                        attempt=attempt,
+                        cwd=str(run_dir.parent.parent),
+                        env=_combined_env,
+                    )
 
                 if result.success:
                     # Output contract enforcement (T034, T039)
@@ -928,6 +1433,27 @@ class PipelineRunner:
                     emit_event(log_path, "stage_completed", stage=stage_cfg.name,
                               stdout=result.stdout, duration_s=result.duration_s)
 
+                    # Message publishing post-stage (v0.4.1)
+                    if stage_cfg.publishes and hasattr(self, '_message_bus') and self._message_bus:
+                        try:
+                            from clawpipe.models import StageMessage
+                            from datetime import datetime as _dt, timezone as _tz
+                            for _mt in stage_cfg.publishes:
+                                _msg = StageMessage(
+                                    type=_mt,
+                                    data={"stdout": (result.stdout or "")[:500]},
+                                    publisher=stage_cfg.name,
+                                    published_at=_dt.now(_tz.utc).isoformat(),
+                                )
+                                self._message_bus.publish(_msg)
+                                emit_event(log_path, "message_published", stage=stage_cfg.name,
+                                          message_type=_mt, pipeline_id=pipeline_id)
+                            state.setdefault("messages_published", []).extend(
+                                [m.model_dump(mode="json") for m in self._message_bus.all_messages()[-len(stage_cfg.publishes):]]
+                            )
+                        except Exception:
+                            pass
+
                     # BEADS post-stage hook (v0.2.0 T066)
                     if stage_cfg.beads_prime:
                         try:
@@ -936,6 +1462,27 @@ class PipelineRunner:
                             emit_event(log_path, "beads_primed", stage=stage_cfg.name)
                         except Exception:
                             pass  # Graceful degradation
+
+                    # US2: Opik span for successful command stage
+                    try:
+                        _model_used = None
+                        if model_route:
+                            _model_used = model_route.resolved_model
+                        span_info = {
+                            "stage_name": stage_cfg.name,
+                            "duration_s": result.duration_s,
+                            "model_used": _model_used,
+                            "failure_class": None,
+                        }
+                        opik_stage_spans.append(span_info)
+                        emit_stage_span(
+                            pipeline_id, stage_cfg.name,
+                            model_used=_model_used,
+                            duration_s=result.duration_s,
+                        )
+                    except Exception:
+                        emit_event(log_path, "opik_unavailable",
+                                  pipeline_id=pipeline_id, stage=stage_cfg.name)
 
                     break
                 else:
@@ -960,6 +1507,29 @@ class PipelineRunner:
                         emit_event(log_path, "stage_failed", stage=stage_cfg.name,
                                   failure_class=failure_class, error=result.stderr,
                                   attempt=attempt)
+
+                        # US2: Opik span for failed command stage
+                        try:
+                            _model_used = None
+                            if model_route:
+                                _model_used = model_route.resolved_model
+                            span_info = {
+                                "stage_name": stage_cfg.name,
+                                "duration_s": result.duration_s,
+                                "model_used": _model_used,
+                                "failure_class": failure_class,
+                            }
+                            opik_stage_spans.append(span_info)
+                            emit_stage_span(
+                                pipeline_id, stage_cfg.name,
+                                model_used=_model_used,
+                                duration_s=result.duration_s,
+                                failure_class=failure_class,
+                            )
+                        except Exception:
+                            emit_event(log_path, "opik_unavailable",
+                                      pipeline_id=pipeline_id, stage=stage_cfg.name)
+
                         break
 
         # Shouldn't reach here normally, but handle gracefully

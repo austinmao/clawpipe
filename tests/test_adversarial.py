@@ -182,7 +182,7 @@ class TestRunAdversarialReview:
             assert call_kwargs["critic_fn"] is not None
 
     def test_adversarial_model_env_override(
-        self, adversarial_stage: StageConfig, run_dir: Path, log_path: Path
+        self, adversarial_stage: StageConfig, run_dir: Path, log_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The critic_fn sets CLAWPIPE_MODEL to the adversarial model during execution."""
         captured_model = {"value": None}
@@ -238,23 +238,18 @@ class TestRunAdversarialReview:
 
             mock_loop.side_effect = side_effect
 
-            # Ensure clean env
-            original = os.environ.pop("CLAWPIPE_MODEL", None)
-            try:
-                outcome = run_adversarial_review(
-                    stage_cfg=adversarial_stage,
-                    run_dir=run_dir,
-                    log_path=log_path,
-                    pipeline_id="test-adv-001",
-                )
-                assert captured_model["value"] == "gemini-2.5-pro"
-                # Verify env var is restored after critic call
-                assert os.environ.get("CLAWPIPE_MODEL") is None
-            finally:
-                if original:
-                    os.environ["CLAWPIPE_MODEL"] = original
-                else:
-                    os.environ.pop("CLAWPIPE_MODEL", None)
+            # Ensure clean env — monkeypatch auto-restores after test
+            monkeypatch.delenv("CLAWPIPE_MODEL", raising=False)
+
+            outcome = run_adversarial_review(
+                stage_cfg=adversarial_stage,
+                run_dir=run_dir,
+                log_path=log_path,
+                pipeline_id="test-adv-001",
+            )
+            assert captured_model["value"] == "gemini-2.5-pro"
+            # Verify env var is restored after critic call
+            assert os.environ.get("CLAWPIPE_MODEL") is None
 
     def test_fallback_when_no_adversarial_model(
         self, sample_rubric_path: str, run_dir: Path, log_path: Path

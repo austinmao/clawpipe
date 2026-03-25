@@ -1,6 +1,6 @@
 """ClawPipe — config-driven pipeline orchestration engine for OpenClaw."""
 
-__version__ = "0.3.0"
+__version__ = "0.5.0"
 
 from clawpipe.config import load_config
 from clawpipe.event_log import emit_event, filter_events, tail_events

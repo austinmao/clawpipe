@@ -1,0 +1,21 @@
+pipeline:
+  name: test-rag-pipeline
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 0
+  backoff: none
+stages:
+  - name: generate-copy
+    command: echo "copy generated with context"
+    rag_sources:
+      - mem0
+      - lessons
+    rag_threshold: 0.6
+  - name: review
+    command: echo "reviewed"
+    depends_on:
+      - generate-copy
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"

@@ -1,0 +1,20 @@
+pipeline:
+  name: test-react-pipeline
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 0
+  backoff: none
+stages:
+  - name: generate-content
+    command: echo "Generated content output"
+    reasoning_mode: react
+    react_config:
+      max_iterations: 3
+  - name: publish
+    command: echo "published"
+    depends_on:
+      - generate-content
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"

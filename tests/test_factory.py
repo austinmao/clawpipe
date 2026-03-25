@@ -1,6 +1,9 @@
-"""Tests for clawpipe.factory — Pipeline Factory (US3)."""
+"""Tests for clawpipe.factory — Pipeline Factory (US3 + v0.5.0 US2)."""
 
 from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -11,6 +14,8 @@ from clawpipe.factory import (
     handle_modification,
     parse_intent,
     query_skill_catalog,
+    refine_with_llm,
+    validate_stage_paths,
 )
 from clawpipe.models import PipelineTemplate, TemplateStatus
 
@@ -326,3 +331,111 @@ class TestHandleModification:
         )
         updated = handle_modification(template, "add something")
         assert "add something" in updated.modifications
+
+
+# ---------------------------------------------------------------------------
+# validate_stage_paths (v0.5.0 US2)
+# ---------------------------------------------------------------------------
+
+
+class TestValidateStagePaths:
+    def test_all_exist_returns_empty(self, tmp_path: Path) -> None:
+        """When all referenced script paths exist, returns empty list."""
+        script = tmp_path / "run.sh"
+        script.write_text("#!/bin/bash\necho ok")
+        config = {
+            "stages": [
+                {"name": "s1", "command": f"bash {script}"},
+            ],
+        }
+        assert validate_stage_paths(config) == []
+
+    def test_missing_script_returns_path(self) -> None:
+        """When a script path does not exist, it appears in the result."""
+        config = {
+            "stages": [
+                {"name": "s1", "command": "bash /nonexistent/path/script.sh"},
+            ],
+        }
+        missing = validate_stage_paths(config)
+        assert "/nonexistent/path/script.sh" in missing
+
+    def test_bare_command_without_path_not_validated(self) -> None:
+        """Commands that are bare names (no / or .) are not validated."""
+        config = {
+            "stages": [
+                {"name": "s1", "command": "echo hello world"},
+            ],
+        }
+        assert validate_stage_paths(config) == []
+
+    def test_empty_command_skipped(self) -> None:
+        """Stages with empty command are skipped."""
+        config = {
+            "stages": [
+                {"name": "s1", "command": ""},
+            ],
+        }
+        assert validate_stage_paths(config) == []
+
+    def test_multiple_missing(self) -> None:
+        """Multiple missing paths are all returned."""
+        config = {
+            "stages": [
+                {"name": "s1", "command": "bash /missing/a.sh"},
+                {"name": "s2", "command": "python3 /missing/b.py"},
+            ],
+        }
+        missing = validate_stage_paths(config)
+        assert len(missing) == 2
+        assert "/missing/a.sh" in missing
+        assert "/missing/b.py" in missing
+
+
+# ---------------------------------------------------------------------------
+# refine_with_llm (v0.5.0 US2)
+# ---------------------------------------------------------------------------
+
+
+class TestRefineWithLlm:
+    def test_no_env_var_returns_none(self) -> None:
+        """When CLAWPIPE_PLANNER_CMD is not set, returns None."""
+        with patch.dict("os.environ", {}, clear=False):
+            # Make sure the env var is absent
+            import os
+            os.environ.pop("CLAWPIPE_PLANNER_CMD", None)
+            result = refine_with_llm({"stages": []}, "test intent")
+            assert result is None
+
+    def test_env_var_set_calls_subprocess(self, tmp_path: Path) -> None:
+        """When CLAWPIPE_PLANNER_CMD is set, subprocess is called and output parsed."""
+        # Create a simple script that echoes modified JSON
+        script = tmp_path / "planner.sh"
+        script.write_text('#!/bin/bash\ncat | python3 -c "import sys,json; d=json.load(sys.stdin); d[\'refined\']=True; print(json.dumps(d))"')
+        script.chmod(0o755)
+
+        with patch.dict("os.environ", {"CLAWPIPE_PLANNER_CMD": f"bash {script}"}):
+            result = refine_with_llm({"stages": []}, "refine this")
+            assert isinstance(result, dict), "refine_with_llm must return a dict on success"
+            assert "stages" in result, "Refined config must preserve 'stages' key"
+            assert result.get("refined") is True
+
+    def test_subprocess_failure_returns_none(self, tmp_path: Path) -> None:
+        """When the planner command fails, returns None gracefully."""
+        script = tmp_path / "fail.sh"
+        script.write_text("#!/bin/bash\nexit 1")
+        script.chmod(0o755)
+
+        with patch.dict("os.environ", {"CLAWPIPE_PLANNER_CMD": f"bash {script}"}):
+            result = refine_with_llm({"stages": []}, "fail intent")
+            assert result is None
+
+    def test_invalid_json_output_returns_none(self, tmp_path: Path) -> None:
+        """When the planner outputs invalid JSON, returns None."""
+        script = tmp_path / "bad_json.sh"
+        script.write_text("#!/bin/bash\necho 'not json'")
+        script.chmod(0o755)
+
+        with patch.dict("os.environ", {"CLAWPIPE_PLANNER_CMD": f"bash {script}"}):
+            result = refine_with_llm({"stages": []}, "bad output")
+            assert result is None

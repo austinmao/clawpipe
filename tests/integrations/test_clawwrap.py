@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
 
 class TestVerifyOutbound:
@@ -79,5 +82,52 @@ class TestVerifyOutbound:
             from clawpipe.integrations import clawwrap
 
             result = clawwrap.verify_outbound("key", "audience", "email")
+
+        assert result is None
+
+
+# ---------------------------------------------------------------------------
+# respx-based tests — validate real HTTP request construction
+# ---------------------------------------------------------------------------
+
+
+class TestClawWrapRespx:
+    @respx.mock
+    def test_verify_outbound_respx_validates_request(self):
+        """Validate actual HTTP request body using respx."""
+        route = respx.post("http://localhost:18789/tools/outbound.verify").mock(
+            return_value=httpx.Response(
+                200, json={"allowed": True, "reason": "in_allowlist"}
+            )
+        )
+        from clawpipe.integrations.clawwrap import verify_outbound
+
+        result = verify_outbound(
+            context_key="webinar-2026",
+            audience="registrants",
+            channel="email",
+        )
+
+        assert result is True
+        assert route.called
+        request = route.calls[0].request
+        body = json.loads(request.content)
+        assert body["context_key"] == "webinar-2026"
+        assert body["audience"] == "registrants"
+        assert body["channel"] == "email"
+
+    @respx.mock
+    def test_verify_outbound_respx_timeout(self):
+        """Timeout returns graceful degradation."""
+        respx.post("http://localhost:18789/tools/outbound.verify").mock(
+            side_effect=httpx.ConnectTimeout("timed out")
+        )
+        from clawpipe.integrations.clawwrap import verify_outbound
+
+        result = verify_outbound(
+            context_key="webinar-2026",
+            audience="registrants",
+            channel="email",
+        )
 
         assert result is None

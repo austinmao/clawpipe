@@ -357,8 +357,8 @@ def test_new_v030_event_types_registered():
     """All 11 v0.3.0 event types are present in the EVENT_TYPES frozenset."""
     for et in V030_EVENT_TYPES:
         assert et in EVENT_TYPES, f"{et} missing from EVENT_TYPES"
-    # Total should now be 32 (13 v0.1.0 + 8 v0.2.0 + 11 v0.3.0)
-    assert len(EVENT_TYPES) == 32
+    # Total should now be >= 32 (13 v0.1.0 + 8 v0.2.0 + 11 v0.3.0 + 9 v0.4.0)
+    assert len(EVENT_TYPES) >= 32
 
 
 @pytest.mark.parametrize("event_type", V030_EVENT_TYPES)

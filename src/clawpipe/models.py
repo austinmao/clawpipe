@@ -27,6 +27,7 @@ class StageType(str, Enum):
     COMMAND = "command"
     APPROVAL = "approval"
     REFLECTION = "reflection"
+    AGENT_DISPATCH = "agent_dispatch"
 
 
 class ReasoningMode(str, Enum):
@@ -34,6 +35,7 @@ class ReasoningMode(str, Enum):
     STANDARD = "standard"
     EXTENDED = "extended"
     AUTO = "auto"
+    REACT = "react"
 
 
 class ReviewerIsolation(str, Enum):
@@ -114,6 +116,17 @@ class RubricCandidateSource(str, Enum):
     CONTRACT = "contract"
     DESCRIPTION = "description"
     HYBRID = "hybrid"
+
+
+class LessonType(str, Enum):
+    ERROR = "error"
+    RESOLUTION = "resolution"
+    OPTIMIZATION = "optimization"
+    PATTERN = "pattern"
+    CONSTRAINT = "constraint"
+    DEPENDENCY = "dependency"
+    PERFORMANCE = "performance"
+    CONFIGURATION = "configuration"
 
 
 class StageStatus(str, Enum):
@@ -444,7 +457,108 @@ class RubricCandidate(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# StageConfig (extended with v0.2.0 + v0.3.0 fields)
+# v0.4.0 models
+# ---------------------------------------------------------------------------
+
+
+class PriorityEvent(BaseModel):
+    """Event wrapper with priority scoring for the priority queue."""
+
+    event_type: str
+    payload: dict[str, Any] = {}
+    priority_score: float = 0.0
+    urgency_weight: float = 50.0
+    pipeline_importance: float = 50.0
+    time_decay_bonus: float = 0.0
+    enqueued_at: str = ""
+    event_id: str = ""
+
+
+class ReActStep(BaseModel):
+    """Single thought-action-observation cycle in a ReAct loop."""
+
+    iteration: int
+    thought: str
+    action_result: str = ""
+    observation: str = ""
+    passed: bool = False
+    duration_s: float = 0.0
+
+
+class RAGChunk(BaseModel):
+    """Retrieved context chunk from a knowledge source."""
+
+    source: str
+    content: str
+    relevance_score: float = 0.0
+    metadata: dict[str, Any] = {}
+
+
+class StageMessage(BaseModel):
+    """Typed message published by a stage for downstream consumption."""
+
+    type: str
+    data: dict[str, Any] = {}
+    publisher: str = ""
+    published_at: str = ""
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0 models
+# ---------------------------------------------------------------------------
+
+
+class PipelineRoute(BaseModel):
+    """Scored match between intent and pipeline config."""
+
+    config_path: str
+    score: float = 0.0
+    health_status: str = "unknown"
+    matched_keywords: list[str] = []
+
+
+class FactHelpfulness(BaseModel):
+    """Tracked helpfulness per retrieved memory chunk."""
+
+    chunk_id: str
+    usage_count: int = 0
+    helpful_count: int = 0
+    last_used: str = ""
+
+
+class PrimingEffectiveness(BaseModel):
+    """Comparison of primed vs unprimed failure rates."""
+
+    pipeline_type: str
+    primed_failure_rate: float = 0.0
+    unprimed_failure_rate: float = 0.0
+    improvement_pct: float = 0.0
+    primed_runs: int = 0
+    unprimed_runs: int = 0
+
+
+class CrossPipelineEnvelope(BaseModel):
+    """Structured trigger data for cross-pipeline communication."""
+
+    correlation_id: str
+    source_pipeline: str
+    completed_steps: list[str] = []
+    quality_score: Optional[float] = None
+    artifacts: list[str] = []
+
+
+class ExplorationFinding(BaseModel):
+    """Advisory finding from exploration pipeline."""
+
+    finding_type: str
+    description: str
+    severity: str = "info"
+    goal_mapping: Optional[str] = None
+    suggested_action: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# StageConfig (extended with v0.2.0 + v0.3.0 + v0.4.0 + v0.5.0 fields)
 # ---------------------------------------------------------------------------
 
 
@@ -473,6 +587,15 @@ class StageConfig(BaseModel):
     approval_timeout: Optional[str] = None
     adversarial_review: Optional[dict[str, Any]] = None
     guardrails: Optional[list[Guardrail]] = None
+    # v0.4.0 fields
+    rag_sources: Optional[list[str]] = None
+    rag_threshold: float = 0.5
+    publishes: Optional[list[str]] = None
+    subscribes: Optional[list[str]] = None
+    react_config: Optional[dict[str, Any]] = None
+    # v0.5.0 fields
+    agent_id: Optional[str] = None
+    health_check_url: Optional[str] = None
 
     @model_validator(mode="after")
     def validate_approval_constraints(self) -> "StageConfig":
@@ -600,6 +723,10 @@ class RunState(BaseModel):
     goal_evaluations: list[dict[str, Any]] = []
     guardrails_checked: list[dict[str, Any]] = []
     triggered_by: Optional[dict[str, Any]] = None
+    # v0.4.0
+    reasoning_steps: dict[str, list[dict[str, Any]]] = {}
+    messages_published: list[dict[str, Any]] = []
+    rag_retrievals: list[dict[str, Any]] = []
 
 
 # ---------------------------------------------------------------------------

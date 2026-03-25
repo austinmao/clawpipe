@@ -264,6 +264,36 @@ def cmd_rubric_gen(args: argparse.Namespace) -> int:
         return 1
 
 
+def cmd_agent_card(args: argparse.Namespace) -> int:
+    """Execute: clawpipe agent-card [--json]"""
+    from clawpipe.agent_card import get_agent_card
+    try:
+        card = get_agent_card()
+        _output(card, args.json)
+        return 0
+    except Exception as e:
+        _output(_error_json(str(e)), args.json)
+        return 1
+
+
+def cmd_learning(args: argparse.Namespace) -> int:
+    """Execute: clawpipe learning --effectiveness --pipeline-type <name> [--json]"""
+    from pathlib import Path
+
+    if args.effectiveness:
+        from clawpipe.lessons import measure_priming_effectiveness
+
+        runs_dir = Path(args.runs_dir)
+        result = measure_priming_effectiveness(runs_dir, args.pipeline_type)
+        data = {"status": "ok", **result.model_dump()}
+        _output(data, args.json)
+        return 0
+
+    data = _error_json("No action specified. Use --effectiveness.")
+    _output(data, args.json)
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clawpipe",
@@ -272,7 +302,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version", "-v",
         action="version",
-        version="%(prog)s 0.3.0",
+        version="%(prog)s 0.5.0",
     )
 
     subparsers = parser.add_subparsers(dest="subcommand")
@@ -345,6 +375,19 @@ def build_parser() -> argparse.ArgumentParser:
     rubric_gen_p.add_argument("--stage", default=None, help="Stage name to generate rubric for")
     rubric_gen_p.add_argument("--json", action="store_true", help="Output result as JSON")
     rubric_gen_p.set_defaults(func=cmd_rubric_gen)
+
+    # ── agent-card (v0.5.0) ────────────────────────────────────────────────
+    agent_card_p = subparsers.add_parser("agent-card", help="Display Agent Card (Google ADK format)")
+    agent_card_p.add_argument("--json", action="store_true", help="Output result as JSON")
+    agent_card_p.set_defaults(func=cmd_agent_card)
+
+    # ── learning (v0.5.0) ─────────────────────────────────────────────────
+    learning_p = subparsers.add_parser("learning", help="Learning effectiveness analysis")
+    learning_p.add_argument("--effectiveness", action="store_true", help="Measure priming effectiveness")
+    learning_p.add_argument("--pipeline-type", required=True, help="Pipeline type to analyze")
+    learning_p.add_argument("--runs-dir", default="/tmp/clawpipe-runs", help="Directory of pipeline runs")
+    learning_p.add_argument("--json", action="store_true", help="Output result as JSON")
+    learning_p.set_defaults(func=cmd_learning)
 
     return parser
 

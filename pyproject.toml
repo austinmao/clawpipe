@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "clawpipe"
-version = "0.3.0"
+version = "0.5.0"
 description = "Config-driven pipeline orchestration engine for OpenClaw"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -22,10 +22,13 @@ dev = [
     "respx>=0.21",
     "pytest-cov>=5.0",
     "pytest-asyncio>=0.23",
+    "fastmcp>=3.1.0",
 ]
+mcp = ["fastmcp>=3.1.0"]
 
 [project.scripts]
 clawpipe = "clawpipe.cli:main"
+clawpipe-mcp = "clawpipe.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/clawpipe"]
