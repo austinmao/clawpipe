@@ -1,0 +1,33 @@
+pipeline:
+  name: test-goals
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 0
+  backoff: none
+goals:
+  - name: quality-target
+    description: "Maintain quality score above 0.8"
+    metric_ref: "quality_score.composite"
+    target: ">= 0.8"
+    alert_threshold: 0.7
+    evaluation_frequency: per_run
+  - name: cost-budget
+    description: "Keep total cost under $5"
+    metric_ref: "opik.cost"
+    target: "<= 5.0"
+    alert_threshold: 4.0
+  - name: completion-rate
+    description: "All stages must complete"
+    metric_ref: "quality_score.completeness"
+    target: ">= 1.0"
+stages:
+  - name: generate
+    command: echo "generating"
+  - name: review
+    command: echo "reviewing"
+    depends_on:
+      - generate
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"

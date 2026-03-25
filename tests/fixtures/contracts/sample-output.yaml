@@ -1,0 +1,18 @@
+assertions:
+  - type: file_exists
+    path: "${artifacts}/output.yaml"
+    description: "Output YAML file must exist"
+
+  - type: yaml_valid
+    path: "${artifacts}/output.yaml"
+    description: "Output must be valid YAML"
+
+  - type: contains
+    path: "${artifacts}/output.yaml"
+    value: "status:"
+    description: "Output must contain a status field"
+
+  - type: word_count_min
+    path: "${artifacts}/output.yaml"
+    value: 5
+    description: "Output must have at least 5 words"

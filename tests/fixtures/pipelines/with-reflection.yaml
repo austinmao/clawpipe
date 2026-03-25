@@ -1,0 +1,22 @@
+pipeline:
+  name: test-reflection-pipeline
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 1
+  backoff: none
+stages:
+  - name: generate-content
+    type: reflection
+    command: echo "draft content"
+    reflection:
+      rubric_path: rubrics/sample.yaml
+      max_iterations: 3
+      reviewer_isolation: fresh
+  - name: publish
+    command: echo "publishing"
+    depends_on:
+      - generate-content
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"

@@ -1,0 +1,28 @@
+pipeline:
+  name: condition-pipeline
+  version: "1.0"
+  description: Pipeline with conditional stage execution
+
+defaults:
+  timeout: 10
+  max_retries: 0
+  backoff: none
+
+stages:
+  - name: check
+    type: approval
+    preview_template: "Check complete."
+
+  - name: conditional-deploy
+    command: bash tests/fixtures/scripts/stage-pass.sh
+    depends_on: [check]
+    condition: "$check.approved"
+
+  - name: always-runs
+    command: bash tests/fixtures/scripts/stage-pass.sh
+    depends_on: [check]
+
+paths:
+  base: "/tmp/clawpipe-test-runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"
+  logs: "${base}/logs"

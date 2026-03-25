@@ -1,0 +1,83 @@
+"""Tests for the ClawWrap integration module."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+
+class TestVerifyOutbound:
+    def test_verify_outbound_returns_true_on_allowed(self):
+        """POST returns 200 with allowed=True — function returns True."""
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"allowed": True, "reason": "in_allowlist"}
+
+        with patch("clawpipe.integrations.clawwrap.httpx") as mock_httpx:
+            mock_httpx.post.return_value = mock_response
+            from clawpipe.integrations.clawwrap import verify_outbound
+
+            result = verify_outbound(
+                context_key="webinar-2026",
+                audience="registrants",
+                channel="email",
+            )
+
+        assert result is True
+
+    def test_verify_outbound_returns_false_on_denied(self):
+        """POST returns 200 with allowed=False — function returns False."""
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"allowed": False, "reason": "not_in_allowlist"}
+
+        with patch("clawpipe.integrations.clawwrap.httpx") as mock_httpx:
+            mock_httpx.post.return_value = mock_response
+            from clawpipe.integrations.clawwrap import verify_outbound
+
+            result = verify_outbound(
+                context_key="webinar-2026",
+                audience="unknown-list",
+                channel="email",
+            )
+
+        assert result is False
+
+    def test_verify_outbound_unavailable_returns_none(self):
+        """Network error returns None (graceful degradation)."""
+        with patch("clawpipe.integrations.clawwrap.httpx") as mock_httpx:
+            import httpx as real_httpx
+            mock_httpx.post.side_effect = real_httpx.ConnectError("Connect failed")
+            from clawpipe.integrations.clawwrap import verify_outbound
+
+            result = verify_outbound(
+                context_key="webinar-2026",
+                audience="registrants",
+                channel="email",
+            )
+
+        assert result is None
+
+    def test_verify_outbound_generic_exception_returns_none(self):
+        """Any exception returns None."""
+        with patch("clawpipe.integrations.clawwrap.httpx") as mock_httpx:
+            mock_httpx.post.side_effect = Exception("Unexpected error")
+            from clawpipe.integrations.clawwrap import verify_outbound
+
+            result = verify_outbound(
+                context_key="webinar-2026",
+                audience="registrants",
+                channel="slack",
+            )
+
+        assert result is None
+
+    def test_verify_outbound_httpx_none_returns_none(self):
+        """When httpx is None (ImportError), returns None."""
+        with patch("clawpipe.integrations.clawwrap.httpx", None):
+            from clawpipe.integrations import clawwrap
+
+            result = clawwrap.verify_outbound("key", "audience", "email")
+
+        assert result is None

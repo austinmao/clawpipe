@@ -1,0 +1,22 @@
+pipeline:
+  name: minimal-pipeline
+  version: "1.0"
+  description: Minimal test pipeline with two sequential stages
+
+defaults:
+  timeout: 10
+  max_retries: 0
+  backoff: none
+
+stages:
+  - name: stage-one
+    command: bash tests/fixtures/scripts/stage-pass.sh
+
+  - name: stage-two
+    command: bash tests/fixtures/scripts/stage-pass.sh
+    depends_on: [stage-one]
+
+paths:
+  base: "/tmp/clawpipe-test-runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"
+  logs: "${base}/logs"

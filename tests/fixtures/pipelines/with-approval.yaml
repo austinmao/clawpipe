@@ -1,0 +1,28 @@
+pipeline:
+  name: approval-pipeline
+  version: "1.0"
+  description: Pipeline with approval gate
+
+defaults:
+  timeout: 10
+  max_retries: 0
+  backoff: none
+
+stages:
+  - name: build
+    command: bash tests/fixtures/scripts/stage-pass.sh
+
+  - name: review
+    type: approval
+    depends_on: [build]
+    preview_template: "Build complete. Ready for review."
+
+  - name: deploy
+    command: bash tests/fixtures/scripts/stage-pass.sh
+    depends_on: [review]
+    condition: "$review.approved"
+
+paths:
+  base: "/tmp/clawpipe-test-runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"
+  logs: "${base}/logs"

@@ -1,0 +1,28 @@
+pipeline:
+  name: parallel-pipeline
+  version: "1.0"
+  description: Pipeline with parallel stage dispatch
+
+defaults:
+  timeout: 30
+  max_retries: 0
+  backoff: none
+
+stages:
+  - name: setup
+    command: bash tests/fixtures/scripts/stage-pass.sh
+
+  - name: parallel-work
+    parallel: true
+    agent: builder
+    depends_on: [setup]
+    command: echo placeholder
+
+  - name: finalize
+    command: bash tests/fixtures/scripts/stage-pass.sh
+    depends_on: [parallel-work]
+
+paths:
+  base: "/tmp/clawpipe-test-runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"
+  logs: "${base}/logs"

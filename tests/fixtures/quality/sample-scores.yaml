@@ -1,0 +1,57 @@
+# Sample quality scores for testing regression detection
+scores:
+  - pipeline_id: run-001
+    confidence: 0.85
+    cost: 0.70
+    completeness: 0.90
+    feedback: 0.80
+    speed: 0.75
+    composite: 0.815
+    scored_at: "2026-03-24T10:00:00Z"
+    model_used: "claude-sonnet-4-6"
+  - pipeline_id: run-002
+    confidence: 0.80
+    cost: 0.75
+    completeness: 0.85
+    feedback: 0.75
+    speed: 0.80
+    composite: 0.795
+    scored_at: "2026-03-24T11:00:00Z"
+    model_used: "claude-sonnet-4-6"
+  - pipeline_id: run-003
+    confidence: 0.82
+    cost: 0.72
+    completeness: 0.88
+    feedback: 0.78
+    speed: 0.77
+    composite: 0.805
+    scored_at: "2026-03-24T12:00:00Z"
+    model_used: "claude-sonnet-4-6"
+  - pipeline_id: run-004
+    confidence: 0.78
+    cost: 0.68
+    completeness: 0.82
+    feedback: 0.72
+    speed: 0.73
+    composite: 0.762
+    scored_at: "2026-03-24T13:00:00Z"
+    model_used: "claude-sonnet-4-6"
+  - pipeline_id: run-005
+    confidence: 0.83
+    cost: 0.71
+    completeness: 0.87
+    feedback: 0.76
+    speed: 0.78
+    composite: 0.801
+    scored_at: "2026-03-24T14:00:00Z"
+    model_used: "claude-sonnet-4-6"
+  # Regression scenario — significant quality drop
+  - pipeline_id: run-006-regression
+    confidence: 0.50
+    cost: 0.40
+    completeness: 0.55
+    feedback: 0.45
+    speed: 0.50
+    composite: 0.492
+    scored_at: "2026-03-24T15:00:00Z"
+    model_used: "claude-sonnet-4-6"

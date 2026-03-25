@@ -1,0 +1,27 @@
+pipeline:
+  name: test-triggered-pipeline
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 0
+  backoff: none
+trigger:
+  type: webhook
+  config:
+    path: /hooks/clawpipe/test-trigger
+    event_types:
+      - form_submitted
+      - campaign_ready
+  queue_depth: 5
+  dedup_window_ms: 3000
+  enabled: true
+stages:
+  - name: process-event
+    command: echo "processing trigger event"
+  - name: notify
+    command: echo "notifying"
+    depends_on:
+      - process-event
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"

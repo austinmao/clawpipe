@@ -1,0 +1,30 @@
+pipeline:
+  name: test-dag-pipeline
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 1
+  backoff: none
+stages:
+  - name: fetch-data
+    command: echo "fetching"
+  - name: process-images
+    command: echo "images"
+    depends_on:
+      - fetch-data
+  - name: process-text
+    command: echo "text"
+    depends_on:
+      - fetch-data
+  - name: generate-html
+    command: echo "html"
+    depends_on:
+      - process-images
+      - process-text
+  - name: deploy
+    command: echo "deploy"
+    depends_on:
+      - generate-html
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"

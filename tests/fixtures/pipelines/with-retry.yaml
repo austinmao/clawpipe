@@ -1,0 +1,20 @@
+pipeline:
+  name: retry-pipeline
+  version: "1.0"
+  description: Pipeline testing retry behavior
+
+defaults:
+  timeout: 10
+  max_retries: 3
+  backoff: exponential
+
+stages:
+  - name: flaky-stage
+    command: bash tests/fixtures/scripts/stage-fail-then-pass.sh
+    max_retries: 3
+    backoff: exponential
+
+paths:
+  base: "/tmp/clawpipe-test-runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"
+  logs: "${base}/logs"

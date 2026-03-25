@@ -1,0 +1,44 @@
+pipeline:
+  name: test-multi-approval
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 0
+  backoff: none
+stages:
+  - name: generate-content
+    command: echo "content ready"
+  - name: review
+    type: approval
+    depends_on:
+      - generate-content
+    preview_template: "Content ready for review."
+    approval_options:
+      - value: send_now
+        label: "Send Now"
+        description: "Send immediately to all recipients"
+        is_default: false
+      - value: schedule
+        label: "Schedule"
+        description: "Schedule for later delivery"
+      - value: revise
+        label: "Revise"
+        description: "Send back for revision"
+      - value: cancel
+        label: "Cancel"
+        description: "Cancel this pipeline"
+        is_default: false
+    approval_timeout: "4h"
+  - name: send
+    command: echo "sending"
+    depends_on:
+      - review
+    condition: "$review.approval.value == send_now"
+  - name: schedule-send
+    command: echo "scheduling"
+    depends_on:
+      - review
+    condition: "$review.approval.value == schedule"
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"

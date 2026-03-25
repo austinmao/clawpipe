@@ -1,0 +1,32 @@
+pipeline:
+  name: test-guardrails
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 0
+  backoff: none
+guardrails:
+  - name: contact-limit
+    check: "contact_count <= 10000"
+    on_fail: block
+    description: "Ensure contact count does not exceed safety limit"
+    severity: critical
+    scope: pre_run
+  - name: cost-budget
+    check: "estimated_cost <= 50.0"
+    on_fail: require_approval
+    description: "Cost exceeds budget"
+    severity: high
+    scope: pre_run
+  - name: target-verified
+    check: "target_exists == true"
+    on_fail: warn
+    description: "Outbound target should be verified"
+    severity: medium
+    scope: pre_send
+stages:
+  - name: send-campaign
+    command: echo "sending campaign"
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"

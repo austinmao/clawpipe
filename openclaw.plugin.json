@@ -1,0 +1,43 @@
+{
+  "name": "clawpipe",
+  "version": "0.1.0",
+  "description": "Config-driven pipeline orchestration engine",
+  "tools": [
+    {
+      "name": "clawpipe",
+      "description": "Run, resume, show, or watch pipelines. Returns Envelope JSON.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["run", "resume", "show", "lessons", "watch"],
+            "description": "Action to perform"
+          },
+          "config_path": {
+            "type": "string",
+            "description": "Path to pipeline YAML config (required for run, resume, show, lessons)"
+          },
+          "pipeline_id": {
+            "type": "string",
+            "description": "Pipeline run identifier"
+          },
+          "approved": {
+            "type": "boolean",
+            "description": "For resume: True to approve, False to reject approval gate"
+          }
+        },
+        "required": ["action"]
+      }
+    }
+  ],
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_runs_dir": {
+        "type": "string",
+        "default": "/tmp/clawpipe-runs"
+      }
+    }
+  }
+}

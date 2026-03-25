@@ -1,0 +1,27 @@
+pipeline:
+  name: test-webhook-trigger
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 0
+  backoff: none
+trigger:
+  type: webhook
+  config:
+    endpoint: /api/pipeline/trigger
+    secret_env: PIPELINE_WEBHOOK_SECRET
+    allowed_ips:
+      - "10.0.0.0/8"
+  queue_depth: 20
+  dedup_window_ms: 10000
+  enabled: true
+stages:
+  - name: process-webhook
+    command: echo "processing webhook payload"
+  - name: notify
+    command: echo "notifying"
+    depends_on:
+      - process-webhook
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"

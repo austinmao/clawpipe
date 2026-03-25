@@ -1,0 +1,27 @@
+pipeline:
+  name: cycle-pipeline
+  version: "1.0"
+  description: Invalid pipeline — contains a dependency cycle
+
+defaults:
+  timeout: 10
+  max_retries: 0
+  backoff: none
+
+stages:
+  - name: stage-a
+    command: echo a
+    depends_on: [stage-c]
+
+  - name: stage-b
+    command: echo b
+    depends_on: [stage-a]
+
+  - name: stage-c
+    command: echo c
+    depends_on: [stage-b]
+
+paths:
+  base: "/tmp/clawpipe-test-runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"
+  logs: "${base}/logs"

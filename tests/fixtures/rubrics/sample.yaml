@@ -1,0 +1,16 @@
+name: sample-rubric
+version: "1.0"
+description: "Sample rubric for testing reflection loops"
+criteria:
+  - name: completeness
+    description: "Output covers all required sections"
+    weight: 0.4
+    threshold: 0.6
+  - name: accuracy
+    description: "Content is factually correct"
+    weight: 0.35
+    threshold: 0.7
+  - name: tone
+    description: "Matches brand voice guidelines"
+    weight: 0.25
+    threshold: 0.5
