@@ -1,6 +1,6 @@
 // @ts-nocheck
 // ClawPipe — OpenClaw gateway bridge plugin
-// Registers `clawpipe` tool and delegates to Python CLI via child_process.
+// Registers `clawpipe` tool and HTTP webhook routes, delegates to Python CLI via child_process.
 // Uses @ts-nocheck to avoid openclaw/plugin-sdk import resolution bug (#53002)
 
 import { execFile } from "node:child_process";
@@ -26,22 +26,111 @@ function textResult(payload) {
 }
 
 async function runCli(pythonBin, repoRoot, args, timeoutMs) {
-  const { stdout, stderr } = await execFileAsync(
-    pythonBin, ["-m", "clawpipe", ...args, "--json"],
-    {
-      cwd: repoRoot, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024,
-      env: { ...process.env, PYTHONPATH: path.join(repoRoot, "clawpipe", "src") },
-    }
-  );
+  let stdout, stderr;
+  try {
+    const result = await execFileAsync(
+      pythonBin, ["-m", "clawpipe", ...args, "--json"],
+      {
+        cwd: repoRoot, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024,
+        env: { ...process.env, PYTHONPATH: path.join(repoRoot, "clawpipe", "src") },
+      }
+    );
+    stdout = result.stdout;
+    stderr = result.stderr;
+  } catch (err) {
+    // CLI exits non-zero for needs_dispatch/needs_approval — still parse stdout
+    stdout = err.stdout ?? "";
+    stderr = err.stderr ?? "";
+    const raw = stdout.trim();
+    if (raw) try { return JSON.parse(raw); } catch {}
+    throw err;
+  }
   const raw = stdout.trim();
   if (!raw) throw new Error(`clawpipe CLI empty stdout${stderr ? ` (${stderr.trim()})` : ""}`);
   try { return JSON.parse(raw); }
   catch { throw new Error(`clawpipe non-JSON: ${raw.slice(0, 500)}`); }
 }
 
+/** Collect request body chunks and JSON-parse them. */
+function readBody(req): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("error", reject);
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf-8").trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch (err) {
+        reject(new Error(`Invalid JSON body: ${err.message}`));
+      }
+    });
+  });
+}
+
+/** Build CLI args array from action name and parsed body params. */
+function buildArgs(action: string, params: Record<string, unknown>): string[] {
+  const args = [action];
+  if (params.config_path) args.push("--config", String(params.config_path));
+  if (params.pipeline_id) args.push("--pipeline-id", String(params.pipeline_id));
+
+  switch (action) {
+    case "run":
+      if (params.reasoning_mode) args.push("--reasoning-mode", String(params.reasoning_mode));
+      break;
+    case "resume":
+      if (params.approved === true) args.push("--approved");
+      else if (params.approved === false) args.push("--rejected");
+      if (params.option_value) args.push("--option-value", String(params.option_value));
+      if (params.stage_result != null) args.push("--stage-result", String(params.stage_result));
+      if (params.stage_error != null) args.push("--stage-error", String(params.stage_error));
+      if (params.cost != null) args.push("--cost", String(params.cost));
+      break;
+    case "watch":
+      if (params.runs_dir) args.push("--runs-dir", String(params.runs_dir));
+      break;
+    case "goals":
+      if (params.last_n) args.push("--last-n", String(params.last_n));
+      break;
+    case "factory":
+      if (params.intent) args.push("--intent", String(params.intent));
+      if (params.modify) args.push("--modify", String(params.modify));
+      break;
+    case "trigger":
+      if (params.trigger_action) args.push("--action", String(params.trigger_action));
+      break;
+    case "rubric-gen":
+      if (params.stage) args.push("--stage", String(params.stage));
+      break;
+    case "heartbeat":
+      if (params.stage) args.push("--stage", String(params.stage));
+      if (params.progress) args.push("--progress", String(params.progress));
+      break;
+  }
+
+  return args;
+}
+
+/** Send a JSON response on a raw Node ServerResponse. */
+function sendJson(res, statusCode: number, payload: unknown) {
+  res.writeHead(statusCode, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(payload));
+}
+
+/** Known HTTP route actions and their path suffixes. */
+const KNOWN_ACTIONS = [
+  "run", "resume", "show", "lessons", "watch",
+  "goals", "factory", "trigger", "rubric-gen", "heartbeat",
+] as const;
+
 export function register(api) {
   const { repoRoot, pythonBin, timeoutMs } = resolveConfig(api);
 
+  // ─── Tool registration (existing) ───────────────────────────────────
   api.registerTool({
     name: "clawpipe",
     description: "Run, resume, show, or watch config-driven pipelines. Returns Envelope JSON.",
@@ -70,43 +159,7 @@ export function register(api) {
     },
     async execute(_id, params) {
       const action = String(params.action);
-      const args = [action];
-      if (params.config_path) args.push("--config", String(params.config_path));
-      if (params.pipeline_id) args.push("--pipeline-id", String(params.pipeline_id));
-
-      switch (action) {
-        case "run":
-          if (params.reasoning_mode) args.push("--reasoning-mode", String(params.reasoning_mode));
-          break;
-        case "resume":
-          if (params.approved === true) args.push("--approved");
-          else if (params.approved === false) args.push("--rejected");
-          if (params.option_value) args.push("--option-value", String(params.option_value));
-          if (params.stage_result != null) args.push("--stage-result", String(params.stage_result));
-          if (params.stage_error != null) args.push("--stage-error", String(params.stage_error));
-          if (params.cost != null) args.push("--cost", String(params.cost));
-          break;
-        case "watch":
-          if (params.runs_dir) args.push("--runs-dir", String(params.runs_dir));
-          break;
-        case "goals":
-          if (params.last_n) args.push("--last-n", String(params.last_n));
-          break;
-        case "factory":
-          if (params.intent) args.push("--intent", String(params.intent));
-          if (params.modify) args.push("--modify", String(params.modify));
-          break;
-        case "trigger":
-          if (params.trigger_action) args.push("--action", String(params.trigger_action));
-          break;
-        case "rubric-gen":
-          if (params.stage) args.push("--stage", String(params.stage));
-          break;
-        case "heartbeat":
-          if (params.stage) args.push("--stage", String(params.stage));
-          if (params.progress) args.push("--progress", String(params.progress));
-          break;
-      }
+      const args = buildArgs(action, params);
 
       try {
         return textResult(await runCli(pythonBin, repoRoot, args, timeoutMs));
@@ -116,7 +169,36 @@ export function register(api) {
     },
   });
 
-  console.log("[clawpipe] tool registered");
+  // ─── HTTP webhook routes ────────────────────────────────────────────
+  for (const action of KNOWN_ACTIONS) {
+    api.registerHttpRoute({
+      path: `/clawpipe/${action}`,
+      auth: "gateway",
+      match: "exact",
+      handler: async (req, res) => {
+        try {
+          const body = await readBody(req);
+          const args = buildArgs(action, body);
+          const result = await runCli(pythonBin, repoRoot, args, timeoutMs);
+          sendJson(res, 200, result);
+        } catch (err) {
+          sendJson(res, 200, { status: "error", error: err.message || String(err), action });
+        }
+      },
+    });
+  }
+
+  // Catch-all for unknown /clawpipe/* paths
+  api.registerHttpRoute({
+    path: "/clawpipe/",
+    auth: "gateway",
+    match: "prefix",
+    handler: async (_req, res) => {
+      sendJson(res, 404, { error: "Unknown action" });
+    },
+  });
+
+  console.log(`[clawpipe] tool registered, ${KNOWN_ACTIONS.length} HTTP routes registered`);
 }
 
 export function activate(api) { register(api); }
