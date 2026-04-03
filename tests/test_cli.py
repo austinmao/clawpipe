@@ -8,6 +8,7 @@ matching how an operator or agent would call it.
 """
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -45,14 +46,17 @@ def _run_clawpipe_cli(*args: str, cwd: Path | None = None) -> subprocess.Complet
 
 
 def test_version_flag():
-    """`python3 -m clawpipe --version` prints '0.5.0' and exits 0."""
+    """`python3 -m clawpipe --version` prints '0.6.0' and exits 0."""
     result = _run_clawpipe("--version")
     assert result.returncode == 0
-    assert "0.5.0" in result.stdout or "0.5.0" in result.stderr
+    assert "0.6.0" in result.stdout or "0.6.0" in result.stderr
 
 
 def test_python_m_clawpipe_version_parity():
     """`python3 -m clawpipe --version` and `clawpipe --version` print the same version."""
+    if shutil.which("clawpipe") is None:
+        pytest.skip("clawpipe console script is not installed in this environment")
+
     module_result = _run_clawpipe("--version")
     cli_result = _run_clawpipe_cli("--version")
 
@@ -142,6 +146,8 @@ def test_no_args_does_not_crash():
     ["resume", "--pipeline-id", "nonexistent-run-999", "--json"],
     ["watch", "--json"],
     ["lessons", "--pipeline-id", "nonexistent-run-999", "--json"],
+    ["validate", "--config", "nonexistent-run-999.yaml", "--json"],
+    ["validate", "nonexistent-run-999.yaml", "--json"],
 ])
 def test_json_flag_produces_valid_json(subcommand_args):
     """All subcommands that support --json produce parseable JSON output, even on error."""
@@ -203,6 +209,42 @@ def test_run_with_minimal_pipeline_json_output(tmp_path):
     assert envelope["status"] in ("ok", "needs_approval", "failed", "cancelled")
 
 
+def test_run_with_dispatch_pipeline_json_output(tmp_path):
+    """`clawpipe run` returns needs_dispatch JSON and exits 0 for dispatch pipelines."""
+    config = {
+        "pipeline": {"name": "dispatch-cli", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "generate-copy",
+                "type": "agent_dispatch",
+                "agent_id": "copywriter",
+                "command": "Write welcome email",
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "dispatch-cli.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    result = _run_clawpipe(
+        "run",
+        "--config", str(config_path),
+        "--pipeline-id", "cli-dispatch-001",
+        "--json",
+    )
+    assert result.returncode == 0
+
+    envelope = json.loads(result.stdout.strip())
+    assert envelope["status"] == "needs_dispatch"
+    assert envelope["pipeline_id"] == "cli-dispatch-001"
+    assert envelope["parallel"] is False
+
+
 # ===========================================================================
 # Direct unit tests — import and call functions directly for coverage
 # ===========================================================================
@@ -214,6 +256,7 @@ from clawpipe.cli import (
     cmd_run,
     cmd_show,
     cmd_resume,
+    cmd_validate,
     cmd_watch,
     cmd_lessons,
     main,
@@ -358,9 +401,32 @@ class TestCmdLessons:
         args = argparse.Namespace(config=None, json=True, pipeline_id="test-001")
         result = cmd_lessons(args)
         assert result == 1
+
+
+class TestCmdValidate:
+    def test_validate_missing_config_returns_1(self, capsys):
+        """cmd_validate returns 1 when config file does not exist."""
+        args = argparse.Namespace(
+            config="/nonexistent-clawpipe-config-xyz.yaml",
+            config_path=None,
+            json=True,
+        )
+        result = cmd_validate(args)
+        assert result == 1
         captured = capsys.readouterr()
         data = json.loads(captured.out.strip())
         assert data["status"] == "error"
+        assert data["code"] == "CONFIG_NOT_FOUND"
+
+    def test_validate_missing_positional_config_returns_1(self, capsys):
+        """cmd_validate accepts positional config_path alias."""
+        args = argparse.Namespace(config=None, config_path="missing.yaml", json=True)
+        result = cmd_validate(args)
+        assert result == 1
+        captured = capsys.readouterr()
+        data = json.loads(captured.out.strip())
+        assert data["status"] == "error"
+        assert data["code"] == "CONFIG_NOT_FOUND"
 
     def test_lessons_no_config_human_returns_1(self, capsys):
         """cmd_lessons returns 1 when no config is specified (human mode)."""

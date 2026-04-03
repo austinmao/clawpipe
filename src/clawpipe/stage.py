@@ -90,66 +90,6 @@ def execute_stage(
         )
 
 
-def dispatch_agent(
-    agent_id: str,
-    task: str,
-    pipeline_id: str,
-    timeout: int = 300,
-    gateway_url: str = "http://localhost:18789",
-) -> StageResult:
-    """Dispatch a task to an OpenClaw agent via the gateway.
-
-    POSTs to the gateway ``/tools/invoke`` endpoint with
-    ``tool=sessions_spawn`` and the given agent_id + task.
-
-    Args:
-        agent_id: The agent identifier (e.g. ``"copywriter"``).
-        task: The task description string to pass to the agent.
-        pipeline_id: Pipeline identifier for logging/correlation.
-        timeout: Maximum seconds to wait for agent completion.
-        gateway_url: Base URL of the OpenClaw gateway.
-
-    Returns:
-        StageResult with the agent's output as stdout.
-
-    Raises:
-        RuntimeError: If the gateway is unreachable or returns an error.
-    """
-    if _httpx is None:
-        raise RuntimeError("httpx is required for agent dispatch")
-
-    payload = {
-        "tool": "sessions_spawn",
-        "args": {
-            "agent_id": agent_id,
-            "task": task,
-        },
-    }
-
-    start = time.monotonic()
-    try:
-        resp = _httpx.post(
-            f"{gateway_url}/tools/invoke",
-            json=payload,
-            timeout=timeout,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        duration = time.monotonic() - start
-        output = data.get("output", data.get("result", ""))
-        return StageResult(
-            name=f"agent:{agent_id}",
-            exit_code=0,
-            stdout=str(output),
-            stderr="",
-            duration_s=duration,
-            attempt=1,
-        )
-    except Exception as e:
-        raise RuntimeError(
-            f"Agent dispatch failed for {agent_id}: {e}"
-        ) from e
-
 
 def dispatch_parallel(
     stage_name: str,

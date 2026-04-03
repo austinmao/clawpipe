@@ -1,0 +1,5 @@
+type: e2e-simple
+target_name: roundtrip-test
+interview_template: e2e-simple
+answers:
+  target_name: roundtrip-test

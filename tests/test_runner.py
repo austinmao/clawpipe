@@ -1272,19 +1272,19 @@ def test_runner_messages_persisted_in_state(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_runner_agent_dispatch_fallback(tmp_path):
-    """When gateway dispatch fails, runner falls back to executing the command."""
+def test_runner_needs_dispatch_returns_envelope(tmp_path):
+    """agent_dispatch stage returns needs_dispatch envelope instead of calling sessions_spawn."""
     import yaml
 
     config = {
-        "pipeline": {"name": "agent-fallback", "version": "1.0"},
+        "pipeline": {"name": "needs-dispatch", "version": "1.0"},
         "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
         "stages": [
             {
                 "name": "generate-copy",
                 "type": "agent_dispatch",
                 "agent_id": "copywriter",
-                "command": f"bash {FIXTURES}/scripts/stage-pass.sh",
+                "command": "Write welcome email for retreat",
             },
         ],
         "paths": {
@@ -1293,39 +1293,34 @@ def test_runner_agent_dispatch_fallback(tmp_path):
             "logs": "${base}/logs",
         },
     }
-    config_path = tmp_path / "agent-fallback.yaml"
+    config_path = tmp_path / "needs-dispatch.yaml"
     config_path.write_text(yaml.dump(config))
 
-    # Mock dispatch_agent to raise RuntimeError (gateway unavailable)
-    with patch("clawpipe.runner.dispatch_agent", side_effect=RuntimeError("gateway down")):
-        runner = PipelineRunner(config_path=str(config_path))
-        envelope = runner.run(pipeline_id="agent-fb-001", args={})
+    runner = PipelineRunner(config_path=str(config_path))
+    envelope = runner.run(pipeline_id="dispatch-001", args={})
 
-    assert envelope.status == "ok"
-    assert envelope.stages_completed == 1
-
-    # Verify the stage completed via fallback
-    from clawpipe.state import load_state
-
-    state = load_state(tmp_path / "runs" / "agent-fb-001" / "state.yaml")
-    stage_status = {s["name"]: s["status"] for s in state["stages"]}
-    assert stage_status["generate-copy"] == "completed"
+    assert envelope.status == "needs_dispatch"
+    assert envelope.agent_id == "copywriter"
+    assert envelope.task == "Write welcome email for retreat"
+    assert envelope.stage == "generate-copy"
+    assert envelope.dispatches is not None
+    assert len(envelope.dispatches) == 1
+    assert envelope.parallel is False
 
 
-def test_runner_agent_dispatch_events(tmp_path):
-    """Agent dispatch emits agent_dispatched event when starting."""
-    import json
+def test_runner_resume_with_stage_result(tmp_path):
+    """After needs_dispatch, resume with stage_result completes the stage."""
     import yaml
 
     config = {
-        "pipeline": {"name": "agent-events", "version": "1.0"},
+        "pipeline": {"name": "resume-result", "version": "1.0"},
         "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
         "stages": [
             {
                 "name": "generate-copy",
                 "type": "agent_dispatch",
                 "agent_id": "copywriter",
-                "command": f"bash {FIXTURES}/scripts/stage-pass.sh",
+                "command": "Write email",
             },
         ],
         "paths": {
@@ -1334,82 +1329,127 @@ def test_runner_agent_dispatch_events(tmp_path):
             "logs": "${base}/logs",
         },
     }
-    config_path = tmp_path / "agent-events.yaml"
+    config_path = tmp_path / "resume-result.yaml"
     config_path.write_text(yaml.dump(config))
 
-    # Mock dispatch_agent to raise RuntimeError so fallback runs
-    with patch("clawpipe.runner.dispatch_agent", side_effect=RuntimeError("gateway down")):
-        runner = PipelineRunner(config_path=str(config_path))
-        envelope = runner.run(pipeline_id="agent-ev-001", args={})
+    runner = PipelineRunner(config_path=str(config_path))
 
-    assert envelope.status == "ok"
+    # Run → should return needs_dispatch
+    envelope1 = runner.run(pipeline_id="resume-001", args={})
+    assert envelope1.status == "needs_dispatch"
 
-    # Check event log for agent_dispatched event
-    log_path = tmp_path / "runs" / "agent-ev-001" / "pipeline.jsonl"
-    assert log_path.exists()
-
-    events = []
-    for line in log_path.read_text().splitlines():
-        if line.strip():
-            events.append(json.loads(line))
-
-    event_types = [e.get("event_type") for e in events]
-    assert "agent_dispatched" in event_types
-    assert "agent_fallback" in event_types
-
-
-def test_runner_agent_dispatch_success(tmp_path):
-    """When dispatch_agent succeeds, stage completes with agent output."""
-    import json
-    import yaml
-    from clawpipe.stage import StageResult
-
-    config = {
-        "pipeline": {"name": "agent-success", "version": "1.0"},
-        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
-        "stages": [
-            {
-                "name": "generate-copy",
-                "type": "agent_dispatch",
-                "agent_id": "copywriter",
-                "command": "echo fallback",
-            },
-        ],
-        "paths": {
-            "base": str(tmp_path / "runs" / "${pipeline_id}"),
-            "artifacts": "${base}/artifacts",
-            "logs": "${base}/logs",
-        },
-    }
-    config_path = tmp_path / "agent-success.yaml"
-    config_path.write_text(yaml.dump(config))
-
-    mock_result = StageResult(
-        name="agent:copywriter",
-        exit_code=0,
-        stdout="Generated copy output",
-        stderr="",
-        duration_s=1.5,
-        attempt=1,
+    # Resume with stage_result → should complete pipeline
+    envelope2 = runner.resume(
+        pipeline_id="resume-001",
+        stage_result="Generated welcome email with CTA",
     )
-    with patch("clawpipe.runner.dispatch_agent", return_value=mock_result):
-        runner = PipelineRunner(config_path=str(config_path))
-        envelope = runner.run(pipeline_id="agent-ok-001", args={})
+    assert envelope2.status == "ok"
+    assert envelope2.stages_completed == 1
 
-    assert envelope.status == "ok"
-    assert envelope.stages_completed == 1
+    # Verify event log
+    from clawpipe.event_log import filter_events
 
-    # Check event log for agent_completed event
-    log_path = tmp_path / "runs" / "agent-ok-001" / "pipeline.jsonl"
-    events = []
-    for line in log_path.read_text().splitlines():
-        if line.strip():
-            events.append(json.loads(line))
-    event_types = [e.get("event_type") for e in events]
-    assert "agent_dispatched" in event_types
-    assert "agent_completed" in event_types
-    # No fallback event since dispatch succeeded
-    assert "agent_fallback" not in event_types
+    log_path = tmp_path / "runs" / "resume-001" / "pipeline.jsonl"
+    events = filter_events(log_path, None)
+    event_types = [e["event_type"] for e in events]
+    assert "agent_dispatch_requested" in event_types
+    assert "agent_dispatch_completed" in event_types
+
+
+def test_runner_resume_with_stage_error(tmp_path):
+    """After needs_dispatch, resume with stage_error marks stage as failed."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "resume-error", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "generate-copy",
+                "type": "agent_dispatch",
+                "agent_id": "copywriter",
+                "command": "Write email",
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "resume-error.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    # Run → needs_dispatch
+    envelope1 = runner.run(pipeline_id="resume-err-001", args={})
+    assert envelope1.status == "needs_dispatch"
+
+    # Resume with error → pipeline fails
+    envelope2 = runner.resume(
+        pipeline_id="resume-err-001",
+        stage_error="Agent timed out after 300s",
+    )
+    assert envelope2.status == "failed"
+
+    # Verify event log
+    from clawpipe.event_log import filter_events
+
+    log_path = tmp_path / "runs" / "resume-err-001" / "pipeline.jsonl"
+    events = filter_events(log_path, None)
+    event_types = [e["event_type"] for e in events]
+    assert "agent_dispatch_failed" in event_types
+
+
+def test_runner_needs_dispatch_with_fallback(tmp_path):
+    """When primary agent fails and fallback_agent_id is set, second dispatch is returned."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "fallback-test", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "generate-copy",
+                "type": "agent_dispatch",
+                "agent_id": "copywriter",
+                "fallback_agent_id": "content-seo",
+                "command": "Write email",
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "fallback-test.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    # Run → needs_dispatch for primary agent
+    envelope1 = runner.run(pipeline_id="fb-001", args={})
+    assert envelope1.status == "needs_dispatch"
+    assert envelope1.agent_id == "copywriter"
+
+    # Resume with error → should get second needs_dispatch with fallback
+    envelope2 = runner.resume(pipeline_id="fb-001", stage_error="Copywriter failed")
+    assert envelope2.status == "needs_dispatch"
+    assert envelope2.agent_id == "content-seo"
+
+    # Resume with success from fallback → pipeline completes
+    envelope3 = runner.resume(pipeline_id="fb-001", stage_result="Fallback generated email")
+    assert envelope3.status == "ok"
+
+    # Verify fallback event
+    from clawpipe.event_log import filter_events
+
+    log_path = tmp_path / "runs" / "fb-001" / "pipeline.jsonl"
+    events = filter_events(log_path, None)
+    event_types = [e["event_type"] for e in events]
+    assert "agent_fallback_triggered" in event_types
 
 
 # ---------------------------------------------------------------------------
@@ -1577,3 +1617,670 @@ def test_runner_agent_card_published_at_start(tmp_path):
     card_events = filter_events(log_path, "agent_card_published")
     assert len(card_events) >= 1
     assert card_events[0].get("name") == "ClawPipe"
+
+
+# ---------------------------------------------------------------------------
+# US10 + US14 — Quality gate with structured verdicts
+# ---------------------------------------------------------------------------
+
+
+def test_runner_quality_gate_passes(tmp_path):
+    """Stage with min_quality=0.5 and good output passes quality gate."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "quality-pass", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "generate-copy",
+                "type": "agent_dispatch",
+                "agent_id": "copywriter",
+                "command": "Write a detailed welcome email for the retreat",
+                "min_quality": 0.5,
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "quality-pass.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    # Run -> needs_dispatch
+    envelope1 = runner.run(pipeline_id="qp-001", args={})
+    assert envelope1.status == "needs_dispatch"
+
+    # Resume with a sufficiently long and detailed stage_result that
+    # the heuristic scorer will give a passing score (>= 0.5 avg).
+    good_output = (
+        "Subject: Welcome to Your Transformative Retreat Experience\n\n"
+        "Dear participant,\n\n"
+        "We are thrilled to have you join us for this upcoming retreat. "
+        "Here is everything you need to know to prepare for your journey. "
+        "This comprehensive guide covers logistics, packing, travel, "
+        "dietary requirements, and the full schedule of activities. "
+        "We look forward to seeing you there and supporting your growth.\n\n"
+        "Best regards,\nThe Ceremonia Team"
+    )
+    envelope2 = runner.resume(pipeline_id="qp-001", stage_result=good_output)
+    assert envelope2.status == "ok"
+    assert envelope2.stages_completed == 1
+
+    # Verify quality_gate_passed event was emitted
+    from clawpipe.event_log import filter_events
+
+    log_path = tmp_path / "runs" / "qp-001" / "pipeline.jsonl"
+    qg_events = filter_events(log_path, "quality_gate_passed")
+    assert len(qg_events) >= 1
+    assert qg_events[0]["stage"] == "generate-copy"
+    assert qg_events[0]["score"] > 0.0
+
+
+def test_runner_quality_gate_revises(tmp_path):
+    """Stage with min_quality=0.9 and mediocre output triggers REVISE."""
+    import yaml
+    from unittest.mock import patch
+
+    config = {
+        "pipeline": {"name": "quality-revise", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "generate-copy",
+                "type": "agent_dispatch",
+                "agent_id": "copywriter",
+                "command": "Write email",
+                "min_quality": 0.9,
+                "max_quality_retries": 3,
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "quality-revise.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    # Run -> needs_dispatch
+    envelope1 = runner.run(pipeline_id="qr-001", args={})
+    assert envelope1.status == "needs_dispatch"
+
+    # Mock the evaluator to return mediocre scores (avg ~0.55, above 0.3 but below 0.9)
+    mock_scores = {
+        "accuracy": 0.55,
+        "completeness": 0.50,
+        "relevance": 0.60,
+        "coherence": 0.55,
+        "helpfulness": 0.55,
+    }
+    with patch("clawpipe.lessons.evaluate_with_llm_judge", return_value=mock_scores):
+        envelope2 = runner.resume(pipeline_id="qr-001", stage_result="Some mediocre output")
+
+    # Should return needs_dispatch with feedback since score < min_quality
+    assert envelope2.status == "needs_dispatch"
+    assert envelope2.stage == "generate-copy"
+    assert envelope2.agent_id == "copywriter"
+    assert "Quality feedback" in envelope2.task
+
+    # Verify quality_gate_rejected event was emitted with verdict=revise
+    from clawpipe.event_log import filter_events
+
+    log_path = tmp_path / "runs" / "qr-001" / "pipeline.jsonl"
+    qg_events = filter_events(log_path, "quality_gate_rejected")
+    assert len(qg_events) >= 1
+    assert qg_events[0]["verdict"] == "revise"
+
+
+# ---------------------------------------------------------------------------
+# US16 — Heartbeat
+# ---------------------------------------------------------------------------
+
+
+def test_runner_heartbeat_updates_state(tmp_path):
+    """Dispatch stage, send heartbeat, verify state has last_heartbeat."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "heartbeat-test", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "long-task",
+                "type": "agent_dispatch",
+                "agent_id": "worker",
+                "command": "Do something that takes a while",
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "heartbeat-test.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    # Run -> needs_dispatch (stage is now "running")
+    envelope1 = runner.run(pipeline_id="hb-001", args={})
+    assert envelope1.status == "needs_dispatch"
+    assert envelope1.stage == "long-task"
+
+    # Send heartbeat
+    result = runner.heartbeat("hb-001", "long-task", progress="50% complete")
+    assert result["status"] == "ok"
+    assert result["stage"] == "long-task"
+    assert result["progress"] == "50% complete"
+
+    # Verify state has last_heartbeat
+    from clawpipe.state import load_state
+
+    state_path = tmp_path / "runs" / "hb-001" / "state.yaml"
+    state = load_state(state_path)
+    stage_state = next(s for s in state["stages"] if s["name"] == "long-task")
+    assert "last_heartbeat" in stage_state
+    assert stage_state["heartbeat_progress"] == "50% complete"
+
+    # Verify heartbeat_received event
+    from clawpipe.event_log import filter_events
+
+    log_path = tmp_path / "runs" / "hb-001" / "pipeline.jsonl"
+    hb_events = filter_events(log_path, "heartbeat_received")
+    assert len(hb_events) >= 1
+    assert hb_events[0]["stage"] == "long-task"
+    assert hb_events[0]["progress"] == "50% complete"
+
+    # Heartbeat for non-running stage should fail
+    err_result = runner.heartbeat("hb-001", "nonexistent-stage", progress="test")
+    assert err_result["status"] == "error"
+
+    # Heartbeat for non-existent pipeline should fail
+    err_result2 = runner.heartbeat("no-such-pipeline", "long-task")
+    assert err_result2["status"] == "error"
+
+
+
+# ---------------------------------------------------------------------------
+# US2 — Parallel native dispatch wave envelope
+# ---------------------------------------------------------------------------
+
+
+def test_runner_parallel_agent_dispatch_wave_returns_envelope(tmp_path):
+    """Multiple runnable agent_dispatch stages return one parallel needs_dispatch envelope."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "parallel-dispatch", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "write-copy",
+                "type": "agent_dispatch",
+                "agent_id": "copywriter",
+                "command": "Write copy",
+            },
+            {
+                "name": "design-hero",
+                "type": "agent_dispatch",
+                "agent_id": "designer",
+                "command": "Design hero",
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "parallel-dispatch.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+    envelope = runner.run(pipeline_id="parallel-dispatch-001", args={})
+
+    assert envelope.status == "needs_dispatch"
+    assert envelope.parallel is True
+    assert envelope.dispatches is not None
+    assert len(envelope.dispatches) == 2
+    assert {dispatch["stage"] for dispatch in envelope.dispatches} == {
+        "write-copy",
+        "design-hero",
+    }
+
+    from clawpipe.event_log import filter_events
+    from clawpipe.state import load_state
+
+    log_path = tmp_path / "runs" / "parallel-dispatch-001" / "pipeline.jsonl"
+    events = filter_events(log_path, "agent_dispatch_requested")
+    assert len(events) == 2
+
+    state = load_state(tmp_path / "runs" / "parallel-dispatch-001" / "state.yaml")
+    running = {s["name"] for s in state["stages"] if s["status"] == "running"}
+    assert running == {"write-copy", "design-hero"}
+
+
+# ---------------------------------------------------------------------------
+# US4 — Result injection to message bus
+# ---------------------------------------------------------------------------
+
+
+def test_runner_dispatch_result_publishes_to_bus(tmp_path):
+    """Dispatched stage with publishes config publishes to bus on resume with result."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "publish-test", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "generate-copy",
+                "type": "agent_dispatch",
+                "agent_id": "copywriter",
+                "command": "Write email copy",
+                "publishes": ["email_draft"],
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "publish-test.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    envelope1 = runner.run(pipeline_id="pub-001", args={})
+    assert envelope1.status == "needs_dispatch"
+
+    envelope2 = runner.resume(
+        pipeline_id="pub-001",
+        stage_result="Here is the email draft content",
+    )
+    assert envelope2.status == "ok"
+
+    from clawpipe.event_log import filter_events
+
+    log_path = tmp_path / "runs" / "pub-001" / "pipeline.jsonl"
+    pub_events = filter_events(log_path, "message_published")
+    assert len(pub_events) >= 1
+    assert pub_events[0]["stage"] == "generate-copy"
+    assert pub_events[0]["message_type"] == "email_draft"
+
+
+# ---------------------------------------------------------------------------
+# US7 — Handoff contract verification
+# ---------------------------------------------------------------------------
+
+
+def test_runner_handoff_contract_passes(tmp_path):
+    """Stage with handoff_contract verification passes when constraints met."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "handoff-pass", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "generate-copy",
+                "type": "agent_dispatch",
+                "agent_id": "copywriter",
+                "command": "Write short email",
+                "handoff_contract": {
+                    "binding": {"tone": "warm"},
+                    "delegated": {"structure": True},
+                    "verification": [
+                        {"type": "word_count_max", "value": 50},
+                        {"type": "contains", "value": "welcome"},
+                    ],
+                },
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "handoff-pass.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    envelope1 = runner.run(pipeline_id="hc-pass-001", args={})
+    assert envelope1.status == "needs_dispatch"
+
+    envelope2 = runner.resume(
+        pipeline_id="hc-pass-001",
+        stage_result="A warm welcome to our retreat experience",
+    )
+    assert envelope2.status == "ok"
+
+    from clawpipe.event_log import filter_events
+
+    log_path = tmp_path / "runs" / "hc-pass-001" / "pipeline.jsonl"
+    passed_events = filter_events(log_path, "handoff_verification_passed")
+    assert len(passed_events) >= 1
+
+
+def test_runner_handoff_contract_fails(tmp_path):
+    """Stage with word_count_max=10 fails when result has 20+ words."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "handoff-fail", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "generate-copy",
+                "type": "agent_dispatch",
+                "agent_id": "copywriter",
+                "command": "Write brief headline",
+                "handoff_contract": {
+                    "binding": {"max_words": 10},
+                    "delegated": {},
+                    "verification": [
+                        {"type": "word_count_max", "value": 10},
+                    ],
+                },
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "handoff-fail.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    envelope1 = runner.run(pipeline_id="hc-fail-001", args={})
+    assert envelope1.status == "needs_dispatch"
+
+    long_result = " ".join(["word"] * 20)
+    envelope2 = runner.resume(
+        pipeline_id="hc-fail-001",
+        stage_result=long_result,
+    )
+    assert envelope2.status == "failed"
+    assert "Handoff verification failed" in (envelope2.error or "")
+
+    from clawpipe.event_log import filter_events
+
+    log_path = tmp_path / "runs" / "hc-fail-001" / "pipeline.jsonl"
+    fail_events = filter_events(log_path, "handoff_verification_failed")
+    assert len(fail_events) >= 1
+
+
+# ---------------------------------------------------------------------------
+# US8 — Adaptive replanning on agent_dispatch failure
+# ---------------------------------------------------------------------------
+
+
+def test_runner_needs_replan_on_failure(tmp_path):
+    """Agent_dispatch stage fails with remaining stages → needs_replan envelope."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "replan-test", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "generate-copy",
+                "type": "agent_dispatch",
+                "agent_id": "copywriter",
+                "command": "Write email",
+            },
+            {
+                "name": "send-email",
+                "command": f"bash {FIXTURES}/scripts/stage-pass.sh",
+                "depends_on": ["generate-copy"],
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "replan-test.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    envelope1 = runner.run(pipeline_id="replan-001", args={})
+    assert envelope1.status == "needs_dispatch"
+
+    envelope2 = runner.resume(
+        pipeline_id="replan-001",
+        stage_error="Agent failed to generate copy",
+    )
+    assert envelope2.status == "needs_replan"
+    assert envelope2.failure_context is not None
+    assert envelope2.failure_context["failed_stage"] == "generate-copy"
+    assert "send-email" in envelope2.failure_context["remaining_stages"]
+
+    from clawpipe.event_log import filter_events
+
+    log_path = tmp_path / "runs" / "replan-001" / "pipeline.jsonl"
+    replan_events = filter_events(log_path, "replan_requested")
+    assert len(replan_events) >= 1
+
+
+# ---------------------------------------------------------------------------
+# SKILL stage — agent resolution (v0.9.1)
+# ---------------------------------------------------------------------------
+
+
+def test_runner_skill_stage_uses_explicit_agent(tmp_path):
+    """SKILL stage with agent field uses that agent in the openclaw command."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "skill-agent", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "brand-extract",
+                "type": "skill",
+                "skill": "brand-extract",
+                "agent": "brand-designer",
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "skill-agent.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    from clawpipe.stage import StageResult
+
+    fake_result = StageResult(
+        name="brand-extract", exit_code=0,
+        stdout='{"status": "ok"}', stderr="", duration_s=1.0,
+    )
+    with patch("clawpipe.runner.execute_stage", return_value=fake_result) as mock_exec:
+        envelope = runner.run(pipeline_id="skill-001", args={})
+
+    assert envelope.status == "ok"
+    call_kwargs = mock_exec.call_args
+    command = call_kwargs.kwargs.get("command") or call_kwargs[1].get("command") or call_kwargs[0][1]
+    assert "--agent brand-designer" in command
+
+
+def test_runner_skill_stage_falls_back_to_creative_director(tmp_path):
+    """SKILL stage without agent field defaults to creative-director."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "skill-default", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "imp-critique",
+                "type": "skill",
+                "skill": "critique",
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "skill-default.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    from clawpipe.stage import StageResult
+
+    fake_result = StageResult(
+        name="imp-critique", exit_code=0,
+        stdout='{"status": "ok"}', stderr="", duration_s=1.0,
+    )
+    with patch("clawpipe.runner.execute_stage", return_value=fake_result) as mock_exec:
+        envelope = runner.run(pipeline_id="skill-002", args={})
+
+    assert envelope.status == "ok"
+    call_kwargs = mock_exec.call_args
+    command = call_kwargs.kwargs.get("command") or call_kwargs[1].get("command") or call_kwargs[0][1]
+    assert "--agent creative-director" in command
+
+
+def test_runner_skill_stage_includes_skill_name_in_task(tmp_path):
+    """SKILL stage task message includes the skill name for agent context."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "skill-task-msg", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "imp-typeset",
+                "type": "skill",
+                "skill": "typeset",
+                "agent": "creative-director",
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "skill-task-msg.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    from clawpipe.stage import StageResult
+
+    fake_result = StageResult(
+        name="imp-typeset", exit_code=0,
+        stdout='{"status": "ok"}', stderr="", duration_s=1.0,
+    )
+    with patch("clawpipe.runner.execute_stage", return_value=fake_result) as mock_exec:
+        envelope = runner.run(pipeline_id="skill-003", args={})
+
+    assert envelope.status == "ok"
+    call_kwargs = mock_exec.call_args
+    command = call_kwargs.kwargs.get("command") or call_kwargs[1].get("command") or call_kwargs[0][1]
+    assert "'typeset'" in command
+
+
+def test_runner_skill_stage_prefers_agent_id_over_default(tmp_path):
+    """SKILL stage with agent_id (not agent) still resolves correctly."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "skill-agent-id", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "imp-audit",
+                "type": "skill",
+                "skill": "audit",
+                "agent_id": "qa-engineer",
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "skill-agent-id.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    from clawpipe.stage import StageResult
+
+    fake_result = StageResult(
+        name="imp-audit", exit_code=0,
+        stdout='{"status": "ok"}', stderr="", duration_s=1.0,
+    )
+    with patch("clawpipe.runner.execute_stage", return_value=fake_result) as mock_exec:
+        envelope = runner.run(pipeline_id="skill-004", args={})
+
+    assert envelope.status == "ok"
+    call_kwargs = mock_exec.call_args
+    command = call_kwargs.kwargs.get("command") or call_kwargs[1].get("command") or call_kwargs[0][1]
+    assert "--agent qa-engineer" in command
+
+
+def test_runner_skill_stage_failed_marks_stage_failed(tmp_path):
+    """SKILL stage with non-zero exit code marks stage as failed."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "skill-fail", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "imp-polish",
+                "type": "skill",
+                "skill": "polish",
+                "agent": "creative-director",
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "skill-fail.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    from clawpipe.stage import StageResult
+
+    fake_result = StageResult(
+        name="imp-polish", exit_code=1,
+        stdout="", stderr="Agent failed", duration_s=2.0,
+    )
+    with patch("clawpipe.runner.execute_stage", return_value=fake_result):
+        envelope = runner.run(pipeline_id="skill-005", args={})
+
+    assert envelope.status == "failed"

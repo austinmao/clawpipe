@@ -1,0 +1,15 @@
+{
+  "result": {
+    "payloads": [
+      {
+        "type": "text",
+        "text": "subject: \"What you can set down this spring\"\npreview_text: \"The equinox is nature's permission slip\"\nbody: |\n  Hi {firstName},\n\n  Something shifts in March. The days stretch longer, the air softens,\n  and the ground thaws — releasing what it held all winter.\n\n  Your nervous system works the same way.\n\n  When you stop carrying what no longer serves you, renewal isn't\n  something you have to force. It happens on its own.\n\n  That's what the equinox teaches us:\n  Letting go is the first step in growth.\n\n  ## What becomes possible?\n\n  After facilitating 650+ people through ceremony, I've noticed a\n  pattern: the breakthroughs don't come from adding more. They come\n  from setting something down.\n\n  A belief you outgrew. A story you keep retelling. A tension you\n  forgot you were holding.\n\n  ## The next Awaken Together retreat\n\n  Our May 2026 cohort opens next week. If you've been sitting with\n  the question — this might be your season.\n\n  Book a Connection Call and we'll talk about whether it's the\n  right fit.\ncta: \"Book Your Connection Call\"\nsignoff: \"Austin\""
+      }
+    ],
+    "model": "claude-sonnet-4-6-20250514",
+    "tokens_used": {
+      "input": 850,
+      "output": 320
+    }
+  }
+}

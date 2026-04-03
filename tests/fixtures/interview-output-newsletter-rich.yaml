@@ -1,0 +1,37 @@
+type: campaign-newsletter
+topic: "Spring Equinox — Renewal and Letting Go"
+send_date: "2026-04-01"
+campaign_slug: spring-equinox-renewal
+interview_template: campaign-newsletter
+answers:
+  topic: "Spring Equinox — Renewal and Letting Go"
+  send_date: "2026-04-01"
+  campaign_slug: spring-equinox-renewal
+  target_audience: >-
+    Ceremonia subscribers and warm leads — people curious about psychedelic-assisted
+    healing who value evidence-based approaches and personal transformation. Mix of
+    retreat alumni and prospective participants.
+  one_big_domino: >-
+    When you stop holding on to what no longer serves you, renewal happens naturally —
+    the equinox is nature's reminder that letting go is the first step in growth.
+  credibility_anchors: >-
+    650+ people facilitated, 60+ retreats, 300+ five-star reviews, licensed
+    psychedelic facilitator, featured in Forbes and Rolling Stone.
+  offer: >-
+    Awaken Together retreat — next cohort May 2026. $5,995 (psilocybin) / $6,995 (ayahuasca).
+    Connection Call is the next step.
+  emotional_hook: >-
+    Spring is the season of shedding — in nature and in the nervous system. What would
+    become possible if you stopped carrying what you picked up last winter?
+  brand_voice: >-
+    Warm, grounded, science-forward. Seth Godin (philosophical, permission-based)
+    filtered through Ceremonia Wise Alchemist. Never pushy, never woo-woo. Evidence
+    first, then invitation.
+  sections_requested: >-
+    Subject line, preview text, hero section with seasonal imagery reference,
+    main body (3-4 sections connecting equinox to inner work), credibility bridge,
+    CTA to Connection Call, sign-off as Austin.
+  word_limit: "600"
+  design_tokens: >-
+    Dark header #1a1a2e, teal CTA #14B8A6, body font Georgia, heading font Inter,
+    Ceremonia logo in header and footer.

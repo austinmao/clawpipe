@@ -181,6 +181,30 @@ def test_load_config_valid_minimal(fixtures_dir):
     assert config.stages[1].name == "stage-two"
 
 
+def test_load_beautify_v2_pipeline():
+    """The beautify v2.0 pipeline loads with tournament and image-generation stages."""
+    repo_root = Path(__file__).resolve().parents[2]
+    config_path = repo_root / "pipelines" / "beautify-v2.0.yaml"
+
+    config = load_config(config_path, pipeline_id="beautify-v2-test")
+
+    stage_names = {stage.name for stage in config.stages}
+    assert "image-generate" in stage_names
+    assert "select-winner" in stage_names
+    assert "generate-variant-2" in stage_names
+    assert "generate-variant-3" in stage_names
+    assert config.thoroughness is not None
+    assert config.thoroughness.default.value == "auto"
+
+    variant_2 = next(stage for stage in config.stages if stage.name == "generate-variant-2")
+    variant_3 = next(stage for stage in config.stages if stage.name == "generate-variant-3")
+    assert variant_2.env == {"VARIANT_SEED": "2"}
+    assert variant_3.env == {"VARIANT_SEED": "3"}
+
+    regen_stage = next(stage for stage in config.stages if stage.name == "regenerate-1")
+    assert regen_stage.condition == "$taste-gate-1.output.composite_score < 0.65"
+
+
 # ---------------------------------------------------------------------------
 # v0.2.0 — reflection stage parsing (T009/T010)
 # ---------------------------------------------------------------------------

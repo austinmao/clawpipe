@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from enum import Enum
+from pathlib import Path
 from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
@@ -28,6 +29,9 @@ class StageType(str, Enum):
     APPROVAL = "approval"
     REFLECTION = "reflection"
     AGENT_DISPATCH = "agent_dispatch"
+    INTERVIEW = "interview"
+    SKILL = "skill"
+    RUBRIC = "rubric"
 
 
 class ReasoningMode(str, Enum):
@@ -36,6 +40,28 @@ class ReasoningMode(str, Enum):
     EXTENDED = "extended"
     AUTO = "auto"
     REACT = "react"
+
+
+class ReasoningEffort(str, Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    XHIGH = "xhigh"
+
+
+class ThoroughnessLevel(str, Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    MAX = "max"
+    AUTO = "auto"
+
+
+class CognitionConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    profile: str = "standard"
+    reasoning_effort: ReasoningEffort = ReasoningEffort.MEDIUM
 
 
 class ReviewerIsolation(str, Enum):
@@ -118,6 +144,15 @@ class RubricCandidateSource(str, Enum):
     HYBRID = "hybrid"
 
 
+class OutputFormat(str, Enum):
+    """Declared output format for agent_dispatch stages (v0.8.0)."""
+
+    YAML = "yaml"
+    JSON = "json"
+    TEXT = "text"
+    TSX = "tsx"
+
+
 class LessonType(str, Enum):
     ERROR = "error"
     RESOLUTION = "resolution"
@@ -136,6 +171,7 @@ class StageStatus(str, Enum):
     FAILED = "failed"
     STALLED = "stalled"
     AWAITING_APPROVAL = "awaiting_approval"
+    AWAITING_INPUT = "awaiting_input"
     PARTIAL = "partial"
     SKIPPED = "skipped"
 
@@ -157,9 +193,20 @@ class PipelineStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
+class QualityVerdictType(str, Enum):
+    PASS = "pass"
+    PASS_WITH_WARNINGS = "pass_with_warnings"
+    REVISE = "revise"
+    FAIL = "fail"
+
+
 class EnvelopeStatus(str, Enum):
     OK = "ok"
     NEEDS_APPROVAL = "needs_approval"
+    NEEDS_DISPATCH = "needs_dispatch"
+    NEEDS_REPLAN = "needs_replan"
+    NEEDS_COMPENSATION = "needs_compensation"
+    NEEDS_INPUT = "needs_input"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
@@ -279,6 +326,60 @@ class RubricResult(BaseModel):
     criterion_results: list[CriterionResult]
 
 
+# ---------------------------------------------------------------------------
+# v0.8.0 models — Agentic Foundation
+# ---------------------------------------------------------------------------
+
+
+class RubricDimension(BaseModel):
+    """Single dimension in an inline output contract rubric (v0.8.0)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    weight: float
+    description: str
+
+    @field_validator("weight")
+    @classmethod
+    def validate_weight(cls, v: float) -> float:
+        if not 0.0 <= v <= 1.0:
+            raise ValueError(f"weight must be between 0.0 and 1.0, got {v}")
+        return v
+
+
+class OutputContractInline(BaseModel):
+    """Inline output contract with required keys, rubric, and pass threshold (v0.8.0).
+
+    Used by agent_dispatch stages for output verification on resume.
+    Lighter-weight than file-based Rubric model used by reflection stages.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    required_keys: list[str] = []
+    rubric: dict[str, RubricDimension] = {}
+    pass_score: float = 80.0
+
+    @model_validator(mode="after")
+    def validate_rubric_weights(self) -> "OutputContractInline":
+        if self.rubric:
+            total = sum(d.weight for d in self.rubric.values())
+            if abs(total - 1.0) > 0.01:
+                raise ValueError(
+                    f"Rubric dimension weights must sum to 1.0 (got {total:.4f})"
+                )
+        return self
+
+
+class RubricScore(BaseModel):
+    """Computed rubric evaluation result (v0.8.0)."""
+
+    dimension_scores: dict[str, float] = {}
+    composite: float = 0.0
+    passed: bool = False
+    pass_score: float = 80.0
+
+
 class QualityScore(BaseModel):
     """Per-run 5-dimension quality assessment."""
 
@@ -341,6 +442,29 @@ class ModelRoute(BaseModel):
     complexity_score: Optional[float] = None
     resolved_model: str
     cost_estimate: Optional[float] = None
+
+
+class ThoroughnessLevelConfig(BaseModel):
+    """Per-level execution controls for pipeline thoroughness."""
+
+    model_config = ConfigDict(frozen=True)
+
+    max_iterations: int = 1
+    quality_threshold: float = 0.5
+    tournament_variants: int = 0
+    impeccable_passes: list[str] | str = "all"
+
+
+class ThoroughnessConfig(BaseModel):
+    """Pipeline-level thoroughness defaults and per-level settings."""
+
+    model_config = ConfigDict(frozen=True)
+
+    default: ThoroughnessLevel = ThoroughnessLevel.AUTO
+    low: Optional[ThoroughnessLevelConfig] = None
+    medium: Optional[ThoroughnessLevelConfig] = None
+    high: Optional[ThoroughnessLevelConfig] = None
+    max: Optional[ThoroughnessLevelConfig] = None
 
 
 # ---------------------------------------------------------------------------
@@ -558,7 +682,88 @@ class ExplorationFinding(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# StageConfig (extended with v0.2.0 + v0.3.0 + v0.4.0 + v0.5.0 fields)
+# v0.6.0 models — Native Agent Dispatch
+# ---------------------------------------------------------------------------
+
+
+class HandoffContract(BaseModel):
+    """Binding constraints + delegated creativity + verification assertions."""
+
+    binding: dict[str, Any] = {}
+    delegated: dict[str, bool] = {}
+    verification: list[dict[str, Any]] = []
+
+
+class DispatchRequest(BaseModel):
+    """Single agent dispatch in a needs_dispatch envelope."""
+
+    agent_id: str
+    task: str
+    stage: str
+    timeout: Optional[int] = None
+    handoff_contract: Optional[HandoffContract] = None
+    publishes: Optional[list[str]] = None
+
+
+class ReplanContext(BaseModel):
+    """Failure context for adaptive replanning."""
+
+    failed_stage: str
+    error: str
+    failure_class: str = ""
+    remaining_stages: list[str] = []
+    completed_artifacts: list[str] = []
+    suggestion: Optional[str] = None
+
+
+class StageResumePayload(BaseModel):
+    """Agent's response to a dispatched stage."""
+
+    stage_result: Optional[str] = None
+    stage_error: Optional[str] = None
+    cost: Optional[float] = None
+
+
+class CompensationAction(BaseModel):
+    """Rollback action for completed stage on pipeline failure."""
+
+    stage: str
+    agent_id: str
+    task: str
+    order: int = 0
+
+
+class HeartbeatUpdate(BaseModel):
+    """In-flight progress from dispatched agent."""
+
+    pipeline_id: str
+    stage: str
+    progress: str = ""
+    timestamp: str = ""
+
+
+class QualityVerdict(BaseModel):
+    """Structured quality evaluation with actionable feedback."""
+
+    verdict: QualityVerdictType
+    score: float = 0.0
+    feedback: list[str] = []
+
+
+class DispatchEffectiveness(BaseModel):
+    """Per-agent success/failure tracking."""
+
+    agent_id: str
+    pipeline_type: str = ""
+    total_dispatches: int = 0
+    successes: int = 0
+    failures: int = 0
+    avg_quality: float = 0.0
+    avg_cost: float = 0.0
+
+
+# ---------------------------------------------------------------------------
+# StageConfig (extended with v0.2.0 + v0.3.0 + v0.4.0 + v0.5.0 + v0.6.0 fields)
 # ---------------------------------------------------------------------------
 
 
@@ -567,6 +772,7 @@ class StageConfig(BaseModel):
     command: Optional[str] = None
     type: StageType = StageType.COMMAND
     depends_on: list[str] = []
+    env: Optional[dict[str, str]] = None
     input_schema: Optional[str] = None
     output_schema: Optional[str] = None
     output_contract: Optional[str] = None
@@ -579,6 +785,8 @@ class StageConfig(BaseModel):
     preview_template: Optional[str] = None
     # v0.2.0 fields
     reasoning_mode: Optional[ReasoningMode] = None
+    # v0.7.0 fields — factory
+    cognition: Optional[CognitionConfig] = None
     reflection: Optional[ReflectionConfig] = None
     beads_dependency: Optional[str] = None
     beads_prime: bool = False
@@ -596,6 +804,43 @@ class StageConfig(BaseModel):
     # v0.5.0 fields
     agent_id: Optional[str] = None
     health_check_url: Optional[str] = None
+    # v0.6.0 fields — native dispatch
+    handoff_contract: Optional[HandoffContract] = None
+    fallback_agent_id: Optional[str] = None
+    min_quality: Optional[float] = None
+    max_quality_retries: int = 3
+    compensation: Optional[CompensationAction] = None
+    # v0.8.0 fields — agentic foundation
+    output_format: Optional[OutputFormat] = None
+    # v0.9.0 fields — beautify pipeline
+    skill: Optional[str] = None  # skill name for type=skill stages
+    rubric_path: Optional[str] = None  # path to rubric YAML for type=rubric stages
+    thoroughness_min: Optional[ThoroughnessLevel] = None
+
+    @model_validator(mode="after")
+    def validate_skill_constraints(self) -> "StageConfig":
+        if self.type == StageType.SKILL and not self.skill:
+            raise ValueError(
+                f"Stage '{self.name}': type=skill requires a 'skill' field"
+            )
+        if self.skill and not re.match(r'^[a-zA-Z0-9][a-zA-Z0-9_-]*$', self.skill):
+            raise ValueError(
+                f"Stage '{self.name}': skill name '{self.skill}' contains invalid characters "
+                "(only alphanumeric, hyphens, underscores allowed)"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_rubric_constraints(self) -> "StageConfig":
+        if self.type == StageType.RUBRIC and not self.rubric_path:
+            raise ValueError(
+                f"Stage '{self.name}': type=rubric requires a 'rubric_path' field"
+            )
+        if self.rubric_path and ".." in Path(self.rubric_path).parts:
+            raise ValueError(
+                f"Stage '{self.name}': rubric_path must not contain '..'"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_approval_constraints(self) -> "StageConfig":
@@ -657,6 +902,9 @@ class PipelineConfig(BaseModel):
     trigger: Optional[EventTrigger] = None
     guardrails: Optional[list[Guardrail]] = None
     audit: Optional[dict[str, Any]] = None
+    # v0.7.0 fields — factory
+    variables: Optional[dict[str, str]] = None
+    thoroughness: Optional[ThoroughnessConfig] = None
 
     @model_validator(mode="after")
     def validate_stages(self) -> "PipelineConfig":
@@ -788,6 +1036,17 @@ class Envelope(BaseModel):
     timeout: Optional[str] = None
     default_option: Optional[str] = None
     recommendation: Optional[str] = None
+    # v0.6.0 — native dispatch fields
+    agent_id: Optional[str] = None
+    task: Optional[str] = None
+    dispatches: Optional[list[dict[str, Any]]] = None
+    parallel: Optional[bool] = None
+    failure_context: Optional[dict[str, Any]] = None
+    compensations: Optional[list[dict[str, Any]]] = None
+    # v0.7.0 — interview stage fields
+    interview_payload: Optional[dict[str, Any]] = None
+    # v0.7.0 — artifact path for agent dispatch callers
+    artifacts_path: Optional[str] = None
 
     @model_validator(mode="after")
     def validate_envelope(self) -> "Envelope":
@@ -800,3 +1059,17 @@ class Envelope(BaseModel):
             if not self.failure_class:
                 raise ValueError("failed envelope requires failure_class")
         return self
+
+
+class InterviewEnvelopePayload(BaseModel):
+    """Payload for interview stage envelopes (v0.7.0)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    prompt: str = ""
+    recommendation: str = ""
+    options: list[dict[str, Any]] = []
+    layer: str = ""
+    provenance: dict[str, Any] = {}
+    artifacts: list[str] = []
+    summary: str = ""

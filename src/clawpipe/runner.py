@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import concurrent.futures
 import copy
+import json
 import os
 import re
 import secrets
+import shlex
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import yaml
 
@@ -30,9 +32,10 @@ from clawpipe.models import (
     PipelineConfig,
     StageStatus,
     StageType,
+    ThoroughnessLevel,
 )
 from clawpipe.retry import calculate_backoff, classify_failure, is_retryable, retry_allowed
-from clawpipe.stage import StageResult, dispatch_agent, execute_stage
+from clawpipe.stage import StageResult, execute_stage
 from clawpipe.state import InvalidTransitionError, load_state, save_state
 from clawpipe.validation import ValidationError, validate_input
 
@@ -55,22 +58,173 @@ def _resolve_paths(paths: dict, pipeline_id: str) -> dict:
     return resolved
 
 
-def _evaluate_condition(condition: str, stages: list[dict]) -> bool:
-    """Evaluate a dot-path boolean condition like '$review.approved'.
+def _resolve_template_path(template: str | None, paths: dict[str, str], pipeline_id: str) -> str | None:
+    """Resolve ${pipeline_id} and known ${path_key} references in a template string."""
+    if not template:
+        return None
 
-    Supports:
-    - '$stage.approved'                      — boolean check (v0.1.0)
-    - '$stage.approval.value == option_val'  — multi-option check (v0.3.0)
+    resolved = template.replace("${pipeline_id}", pipeline_id)
+    for key, value in paths.items():
+        resolved = resolved.replace(f"${{{key}}}", value)
+    return resolved
+
+
+def _resolve_runtime_command(
+    command: str | None,
+    paths: dict[str, str],
+    args: dict[str, Any],
+    pipeline_id: str,
+) -> str:
+    """Resolve command templates using pipeline paths, args, and pipeline_id."""
+    if not command:
+        return ""
+
+    resolved = command.replace("${pipeline_id}", shlex.quote(str(pipeline_id)))
+    for key, value in paths.items():
+        resolved = resolved.replace(f"${{{key}}}", shlex.quote(str(value)))
+    for key, value in args.items():
+        resolved = resolved.replace(f"${{{key}}}", shlex.quote(str(value)))
+    return resolved
+
+
+def _is_contract_spec_path(path: str | None) -> bool:
+    """Return True when the output_contract points to a YAML contract spec."""
+    if not path:
+        return False
+    lowered = path.lower()
+    return lowered.endswith(".yaml") or lowered.endswith(".yml")
+
+
+def _resolve_json_path(data: dict[str, Any] | None, path: str) -> Any | None:
+    """Traverse a dot-separated path into a nested dict/list.
+
+    Examples:
+        _resolve_json_path({"a": {"b": 1}}, "a.b") => 1
+        _resolve_json_path({"x": [10, 20]}, "x.0") => 10
+
+    Returns the resolved value, or None if any segment is missing.
+    """
+    current = data
+    for segment in path.split("."):
+        if current is None:
+            return None
+        if isinstance(current, dict):
+            current = current.get(segment)
+        elif isinstance(current, (list, tuple)):
+            try:
+                current = current[int(segment)]
+            except (ValueError, IndexError):
+                return None
+        else:
+            return None
+    return current
+
+
+_THOROUGHNESS_ORDER = {
+    ThoroughnessLevel.LOW: 1,
+    ThoroughnessLevel.MEDIUM: 2,
+    ThoroughnessLevel.HIGH: 3,
+    ThoroughnessLevel.MAX: 4,
+}
+
+
+def _resolve_auto_thoroughness(stages: list[dict]) -> ThoroughnessLevel:
+    """Map the latest available avg_score to a concrete thoroughness level."""
+    for stage in reversed(stages):
+        avg_score = _resolve_json_path(stage.get("output"), "avg_score")
+        if avg_score is None:
+            continue
+        try:
+            score = float(avg_score)
+        except (TypeError, ValueError):
+            continue
+        if score >= 0.7:
+            return ThoroughnessLevel.LOW
+        if score >= 0.5:
+            return ThoroughnessLevel.MEDIUM
+        if score >= 0.3:
+            return ThoroughnessLevel.HIGH
+        return ThoroughnessLevel.MAX
+    return ThoroughnessLevel.MEDIUM
+
+
+def _thoroughness_satisfied(stage_cfg, current_thoroughness: ThoroughnessLevel) -> bool:
+    """Return True when the current run level meets the stage minimum."""
+    if stage_cfg.thoroughness_min is None:
+        return True
+    if current_thoroughness == ThoroughnessLevel.AUTO:
+        return True
+    stage_level = _THOROUGHNESS_ORDER.get(stage_cfg.thoroughness_min, 0)
+    current_level = _THOROUGHNESS_ORDER.get(current_thoroughness, 4)
+    return current_level >= stage_level
+
+
+# Numeric comparison operators
+_COMPARE_OPS = {
+    "<": lambda a, b: a < b,
+    "<=": lambda a, b: a <= b,
+    ">": lambda a, b: a > b,
+    ">=": lambda a, b: a >= b,
+    "==": lambda a, b: a == b,
+    "!=": lambda a, b: a != b,
+}
+
+# Match: $stage.output.path.to.field <op> <number_or_string>
+_CONDITION_NUMERIC_RE = re.compile(
+    r"\$([a-zA-Z0-9_\-]+)\.output\.([a-zA-Z0-9_.]+)\s*(<=|>=|!=|<|>|==)\s*(.+)"
+)
+
+# Match: $stage.approval.value == literal (v0.3.0)
+_CONDITION_APPROVAL_RE = re.compile(
+    r"\$([a-zA-Z0-9_\-]+)\.approval\.value\s*==\s*(\S+)"
+)
+
+
+def _evaluate_condition(condition: str, stages: list[dict]) -> bool:
+    """Evaluate a condition expression against stage state.
+
+    Supports (checked in order):
+    - '$stage.approved'                           — boolean check (v0.1.0)
+    - '$stage.approval.value == option_val'       — multi-option check (v0.3.0)
+    - '$stage.output.field.path <op> <value>'     — numeric/string comparison (v0.9.0)
+      where <op> is one of: <, <=, >, >=, ==, !=
+      and <value> is a number (float) or quoted string
 
     Returns True if condition is satisfied, False otherwise.
+    Returns True if condition is empty (no condition = always run).
+    Returns False if the referenced stage or field is not found.
     """
     if not condition:
         return True
 
+    # v0.9.0: numeric/string comparison against structured output
+    num_match = _CONDITION_NUMERIC_RE.match(condition)
+    if num_match:
+        stage_name = num_match.group(1)
+        field_path = num_match.group(2)
+        operator = num_match.group(3)
+        raw_value = num_match.group(4).strip().strip("'\"")
+
+        for stage in stages:
+            if stage["name"] == stage_name:
+                output = stage.get("output")
+                if output is None:
+                    return False
+                actual = _resolve_json_path(output, field_path)
+                if actual is None:
+                    return False
+                # Try numeric comparison first
+                try:
+                    actual_num = float(actual)
+                    expected_num = float(raw_value)
+                    return _COMPARE_OPS[operator](actual_num, expected_num)
+                except (ValueError, TypeError):
+                    # Fall back to string comparison
+                    return _COMPARE_OPS[operator](str(actual), raw_value)
+        return False
+
     # v0.3.0: match '$stage.approval.value == literal' pattern
-    eq_match = re.match(
-        r"\$([a-zA-Z0-9_\-]+)\.approval\.value\s*==\s*(\S+)", condition
-    )
+    eq_match = _CONDITION_APPROVAL_RE.match(condition)
     if eq_match:
         stage_name = eq_match.group(1)
         expected_value = eq_match.group(2)
@@ -82,7 +236,6 @@ def _evaluate_condition(condition: str, stages: list[dict]) -> bool:
         return False
 
     # v0.1.0: '$stage.field' dot-path
-    # Strip leading $
     path = condition.lstrip("$")
     parts = path.split(".", 1)
     stage_name = parts[0]
@@ -98,6 +251,24 @@ def _evaluate_condition(condition: str, stages: list[dict]) -> bool:
     return False
 
 
+def _evaluate_handoff_verification(stage_result: str, verification: list[dict]) -> list[str]:
+    """Evaluate handoff verification assertions. Returns list of failure messages."""
+    failures: list[str] = []
+    words = stage_result.split()
+    for assertion in verification:
+        atype = assertion.get("type", "")
+        value = assertion.get("value")
+        if atype == "word_count_max" and len(words) > int(value):
+            failures.append(f"word_count_max: {len(words)} > {value}")
+        elif atype == "word_count_min" and len(words) < int(value):
+            failures.append(f"word_count_min: {len(words)} < {value}")
+        elif atype == "contains" and str(value) not in stage_result:
+            failures.append(f"contains: '{value}' not found")
+        elif atype == "not_contains" and str(value) in stage_result:
+            failures.append(f"not_contains: '{value}' found")
+    return failures
+
+
 def _make_envelope(status: str, pipeline_id: str, **kwargs) -> Envelope:
     return Envelope(status=status, pipeline_id=pipeline_id, **kwargs)
 
@@ -105,9 +276,20 @@ def _make_envelope(status: str, pipeline_id: str, **kwargs) -> Envelope:
 class PipelineRunner:
     """Orchestrates pipeline execution: init, sequence, approval gates, resume."""
 
-    def __init__(self, config_path: str):
+    def __init__(
+        self,
+        config_path: str,
+        thoroughness: str | ThoroughnessLevel | None = None,
+    ):
         self.config_path = config_path
+        self._workspace_cwd = str(Path.cwd())
         self._config: Optional[PipelineConfig] = None
+        self._thoroughness = (
+            thoroughness
+            if isinstance(thoroughness, ThoroughnessLevel) or thoroughness is None
+            else ThoroughnessLevel(thoroughness)
+        )
+        self._last_auto_resolved: Optional[ThoroughnessLevel] = None
 
     def _get_config(self, pipeline_id: Optional[str] = None) -> PipelineConfig:
         if self._config is None:
@@ -198,6 +380,34 @@ class PipelineRunner:
             return True
         return _evaluate_condition(stage_cfg.condition, stages)
 
+    def _current_thoroughness(
+        self,
+        config: PipelineConfig,
+        stages: list[dict],
+        log_path: Optional[Path] = None,
+    ) -> ThoroughnessLevel:
+        """Resolve the active thoroughness, including AUTO mode."""
+        configured = self._thoroughness
+        if configured is None:
+            configured = (
+                config.thoroughness.default
+                if config.thoroughness is not None
+                else ThoroughnessLevel.AUTO
+            )
+
+        if configured != ThoroughnessLevel.AUTO:
+            return configured
+
+        resolved = _resolve_auto_thoroughness(stages)
+        if log_path is not None and resolved != self._last_auto_resolved:
+            emit_event(
+                log_path,
+                "thoroughness_auto_resolved",
+                resolved=resolved.value,
+            )
+            self._last_auto_resolved = resolved
+        return resolved
+
     def _get_preceding_stdout(self, state: dict, depends_on: list, run_dir: Path) -> str:
         """Get last 500 chars of the preceding stage's stdout from the event log."""
         if not depends_on:
@@ -216,6 +426,158 @@ class PipelineRunner:
         except Exception:
             pass
         return ""
+
+    def _verify_stage_contract(
+        self,
+        stage_cfg,
+        stage_output_path: str,
+        log_path: Path,
+        pipeline_id: str,
+    ) -> list[str]:
+        """Verify stage output against inline output contract (v0.8.0).
+
+        Returns list of violation strings (empty = pass).
+        """
+        from clawpipe.contracts import verify_output_contract
+        from clawpipe.models import OutputContractInline, RubricDimension
+
+        # Parse output_contract — may be a file path (str) or inline dict
+        contract = None
+        oc = stage_cfg.output_contract
+        if isinstance(oc, dict):
+            # Inline contract dict from config
+            rubric_raw = oc.get("rubric", {})
+            rubric = {}
+            for k, v in rubric_raw.items():
+                if isinstance(v, dict):
+                    rubric[k] = RubricDimension(**v)
+                else:
+                    rubric[k] = v
+            contract = OutputContractInline(
+                required_keys=oc.get("required_keys", []),
+                rubric=rubric,
+                pass_score=oc.get("pass_score", 80.0),
+            )
+        elif isinstance(oc, str) and oc:
+            # File path — try to load as YAML
+            try:
+                oc_path = Path(oc)
+                if oc_path.exists():
+                    with open(oc_path) as f:
+                        oc_data = yaml.safe_load(f) or {}
+                    if isinstance(oc_data, dict):
+                        rubric_raw = oc_data.get("rubric", {})
+                        rubric = {}
+                        for k, v in rubric_raw.items():
+                            if isinstance(v, dict):
+                                rubric[k] = RubricDimension(**v)
+                            else:
+                                rubric[k] = v
+                        contract = OutputContractInline(
+                            required_keys=oc_data.get("required_keys", []),
+                            rubric=rubric,
+                            pass_score=oc_data.get("pass_score", 80.0),
+                        )
+            except Exception:
+                pass
+
+        if not contract:
+            return []
+
+        output_format = (
+            stage_cfg.output_format.value
+            if stage_cfg.output_format
+            else None
+        )
+        return verify_output_contract(stage_output_path, contract, output_format)
+
+    # v0.8.0 — artifact reference pattern
+    _ARTIFACT_REF_RE = re.compile(
+        r"\$CLAWPIPE_ARTIFACTS/([a-zA-Z0-9_-]+)/output\.yaml"
+    )
+
+    def _resolve_artifact_refs(
+        self, task_desc: str, artifacts_path: str | None
+    ) -> str:
+        """Replace ``$CLAWPIPE_ARTIFACTS/<stage>/output.yaml`` refs with content.
+
+        Reads the actual artifact file, extracts meaningful content from JSON
+        envelopes, and inlines it into the task description (truncated at 4000
+        chars per reference).
+        """
+        if not artifacts_path:
+            return task_desc
+
+        from clawpipe.contracts import extract_meaningful_content
+
+        refs: list[tuple[str, str]] = []
+        for match in self._ARTIFACT_REF_RE.finditer(task_desc):
+            refs.append((match.group(0), match.group(1)))
+
+        if not refs:
+            return task_desc
+
+        suffix_parts: list[str] = []
+        for _ref_str, stage_name in refs:
+            file_path = Path(artifacts_path) / stage_name / "output.yaml"
+            if not file_path.exists():
+                suffix_parts.append(
+                    f"\n### {stage_name}: [not yet available — file not found]"
+                )
+                continue
+            try:
+                raw = file_path.read_text()
+            except Exception:
+                suffix_parts.append(
+                    f"\n### {stage_name}: [error reading artifact file]"
+                )
+                continue
+            # Binary content check
+            if "\x00" in raw:
+                suffix_parts.append(
+                    f"\n### {stage_name}: [binary content — cannot inline]"
+                )
+                continue
+            meaningful = extract_meaningful_content(raw)
+            if len(meaningful) > 4000:
+                meaningful = meaningful[:4000] + "\n[truncated at 4000 chars]"
+            suffix_parts.append(f"\n### {stage_name} output:\n{meaningful}")
+
+        if suffix_parts:
+            task_desc += (
+                "\n\n--- PRIOR STAGE OUTPUTS (resolved by ClawPipe) ---"
+                + "".join(suffix_parts)
+            )
+        return task_desc
+
+    def _build_dispatch_data(self, stage_cfg, artifacts_path: str | None = None) -> tuple[str, str, dict]:
+        """Build the dispatch payload for an agent_dispatch stage.
+
+        When *artifacts_path* is provided it is included in ``dispatch_data``
+        so that callers (gateway plugins, E2E tests) can forward it to the
+        dispatched agent as ``$CLAWPIPE_ARTIFACTS``.
+
+        v0.8.0: Resolves ``$CLAWPIPE_ARTIFACTS/<stage>/output.yaml`` references
+        in the task description before building the envelope.
+        """
+        agent_id = stage_cfg.agent_id or stage_cfg.agent or stage_cfg.name
+        task_desc = stage_cfg.command or f"Execute stage {stage_cfg.name}"
+        # v0.8.0 — resolve artifact references in task description
+        task_desc = self._resolve_artifact_refs(task_desc, artifacts_path)
+        dispatch_data: dict[str, object] = {
+            "agent_id": agent_id,
+            "task": task_desc,
+            "stage": stage_cfg.name,
+        }
+        if artifacts_path:
+            dispatch_data["artifacts_path"] = artifacts_path
+        if stage_cfg.timeout:
+            dispatch_data["timeout"] = stage_cfg.timeout
+        if stage_cfg.handoff_contract:
+            dispatch_data["handoff_contract"] = stage_cfg.handoff_contract.model_dump(mode="json")
+        if stage_cfg.publishes:
+            dispatch_data["publishes"] = stage_cfg.publishes
+        return agent_id, task_desc, dispatch_data
 
     def run(self, pipeline_id: Optional[str] = None, args: Optional[dict] = None) -> Envelope:
         """Start a new pipeline run.
@@ -259,6 +621,10 @@ class PipelineRunner:
         channel: Optional[str] = None,
         reasoning: Optional[str] = None,
         metadata: Optional[dict] = None,
+        stage_result: Optional[str] = None,
+        stage_error: Optional[str] = None,
+        cost: Optional[float] = None,
+        stage_output: Optional[str] = None,
     ) -> Envelope:
         """Resume a paused or failed pipeline.
 
@@ -468,6 +834,243 @@ class PipelineRunner:
                             stages_remaining=remaining,
                         )
 
+        # Handle dispatched stage resume (v0.6.0 native dispatch)
+        if stage_result is not None or stage_error is not None:
+            running_stages = [s for s in state["stages"] if s["status"] == "running"]
+            if running_stages:
+                dispatched = running_stages[0]
+                if stage_result is not None:
+                    dispatched["status"] = "completed"
+                    dispatched["completed_at"] = _now_iso()
+                    emit_event(log_path, "agent_dispatch_completed",
+                              stage=dispatched["name"], pipeline_id=pipeline_id)
+                    # Record cost if provided
+                    if cost is not None:
+                        emit_event(log_path, "dispatch_cost_recorded",
+                                  stage=dispatched["name"], cost=cost)
+                    # Record artifact output path if provided (v0.7.0)
+                    if stage_output is not None:
+                        dispatched["output_path"] = stage_output
+                        emit_event(log_path, "stage_output_recorded",
+                                  stage=dispatched["name"], output_path=stage_output,
+                                  pipeline_id=pipeline_id)
+                    # US4: Publish to message bus if stage has publishes
+                    _us4_config = load_config(self.config_path, args={"pipeline_id": pipeline_id})
+                    _us4_stage_map = {s.name: s for s in _us4_config.stages}
+                    _us4_dcfg = _us4_stage_map.get(dispatched["name"])
+                    if _us4_dcfg and _us4_dcfg.publishes:
+                        try:
+                            from clawpipe.protocol import MessageBus
+                            from clawpipe.models import StageMessage
+                            bus = MessageBus(log_path=log_path)
+                            for msg_type in _us4_dcfg.publishes:
+                                msg = StageMessage(
+                                    type=msg_type,
+                                    data={"stdout": stage_result[:500]},
+                                    publisher=dispatched["name"],
+                                    published_at=datetime.now(timezone.utc).isoformat(),
+                                )
+                                bus.publish(msg)
+                                emit_event(log_path, "message_published",
+                                          stage=dispatched["name"],
+                                          message_type=msg_type,
+                                          pipeline_id=pipeline_id)
+                        except Exception:
+                            pass
+                    # US7: Handoff contract verification
+                    if _us4_dcfg and _us4_dcfg.handoff_contract and _us4_dcfg.handoff_contract.verification:
+                        hc_failures = _evaluate_handoff_verification(
+                            stage_result, _us4_dcfg.handoff_contract.verification
+                        )
+                        if hc_failures:
+                            dispatched["status"] = "failed"
+                            dispatched["failure_class"] = FailureClass.CONTENT.value
+                            dispatched["error"] = f"Handoff verification failed: {'; '.join(hc_failures)}"
+                            emit_event(log_path, "handoff_verification_failed",
+                                      stage=dispatched["name"],
+                                      failures=hc_failures,
+                                      pipeline_id=pipeline_id)
+                            save_state(state, state_path)
+                        else:
+                            emit_event(log_path, "handoff_verification_passed",
+                                      stage=dispatched["name"],
+                                      pipeline_id=pipeline_id)
+                    # v0.8.0: Output contract verification
+                    if (
+                        dispatched["status"] == "completed"
+                        and stage_output is not None
+                        and _us4_dcfg
+                    ):
+                        _contract_violations = self._verify_stage_contract(
+                            _us4_dcfg, stage_output, log_path, pipeline_id
+                        )
+                        if _contract_violations:
+                            dispatched["status"] = "running"
+                            dispatched["completed_at"] = None
+                            original_task = _us4_dcfg.command or f"Execute stage {dispatched['name']}"
+                            feedback = (
+                                "Previous output failed contract verification:\n"
+                                + "\n".join(f"- {v}" for v in _contract_violations)
+                                + "\n\nFix the issues and resubmit. Original task:\n"
+                                + original_task
+                            )
+                            save_state(state, state_path)
+                            emit_event(
+                                log_path, "contract_verification_failed",
+                                stage=dispatched["name"],
+                                violations=_contract_violations,
+                                pipeline_id=pipeline_id,
+                            )
+                            return _make_envelope(
+                                EnvelopeStatus.NEEDS_DISPATCH.value, pipeline_id,
+                                stage=dispatched["name"],
+                                agent_id=_us4_dcfg.agent_id or _us4_dcfg.agent or dispatched["name"],
+                                task=feedback,
+                                parallel=False,
+                            )
+                        else:
+                            emit_event(
+                                log_path, "contract_verification_passed",
+                                stage=dispatched["name"],
+                                pipeline_id=pipeline_id,
+                            )
+                elif stage_error is not None:
+                    dispatched["status"] = "failed"
+                    dispatched["completed_at"] = _now_iso()
+                    dispatched["failure_class"] = FailureClass.EXTERNAL.value
+                    dispatched["error"] = stage_error
+                    emit_event(log_path, "agent_dispatch_failed",
+                              stage=dispatched["name"], error=stage_error,
+                              pipeline_id=pipeline_id)
+                save_state(state, state_path)
+
+                # Check for fallback_agent_id on the dispatched stage config
+                config = load_config(self.config_path, args={"pipeline_id": pipeline_id})
+                stage_cfg_map = {s.name: s for s in config.stages}
+                dcfg = stage_cfg_map.get(dispatched["name"])
+                if (
+                    stage_error is not None
+                    and dcfg
+                    and dcfg.fallback_agent_id
+                    and not dispatched.get("_fallback_attempted")
+                ):
+                    # Return needs_dispatch with fallback agent
+                    dispatched["status"] = "running"
+                    dispatched["_fallback_attempted"] = True
+                    dispatched["failure_class"] = None
+                    dispatched["error"] = None
+                    save_state(state, state_path)
+                    emit_event(log_path, "agent_fallback_triggered",
+                              stage=dispatched["name"],
+                              fallback_agent_id=dcfg.fallback_agent_id,
+                              pipeline_id=pipeline_id)
+                    return _make_envelope(
+                        EnvelopeStatus.NEEDS_DISPATCH.value, pipeline_id,
+                        stage=dispatched["name"],
+                        agent_id=dcfg.fallback_agent_id,
+                        task=dcfg.command or f"Execute stage {dispatched['name']}",
+                        parallel=False,
+                    )
+
+                if (
+                    stage_error is not None
+                    and dcfg
+                    and dcfg.type == StageType.AGENT_DISPATCH
+                ):
+                    remaining_stages = [
+                        s["name"] for s in state["stages"] if s["status"] == "pending"
+                    ]
+                    if remaining_stages:
+                        emit_event(
+                            log_path, "replan_requested",
+                            stage=dispatched["name"],
+                            remaining_stages=remaining_stages,
+                            pipeline_id=pipeline_id,
+                        )
+                        return _make_envelope(
+                            EnvelopeStatus.NEEDS_REPLAN.value, pipeline_id,
+                            stage=dispatched["name"],
+                            failure_context={
+                                "failed_stage": dispatched["name"],
+                                "error": dispatched.get("error", ""),
+                                "failure_class": dispatched.get("failure_class", ""),
+                                "remaining_stages": remaining_stages,
+                            },
+                        )
+
+                # Quality gate check (US10 + US14)
+                if dcfg and dcfg.min_quality is not None and stage_result is not None:
+                    from clawpipe.lessons import evaluate_with_llm_judge
+
+                    scores = evaluate_with_llm_judge(stage_result, dispatched["name"], "")
+                    avg_score = sum(scores.values()) / len(scores) if scores else 0.0
+
+                    quality_retries = dispatched.get("_quality_retries", 0)
+
+                    if avg_score >= dcfg.min_quality:
+                        # PASS or PASS_WITH_WARNINGS
+                        verdict = (
+                            "pass"
+                            if avg_score >= dcfg.min_quality + 0.1
+                            else "pass_with_warnings"
+                        )
+                        emit_event(
+                            log_path, "quality_gate_passed",
+                            stage=dispatched["name"],
+                            verdict=verdict,
+                            score=round(avg_score, 3),
+                        )
+                    elif avg_score >= 0.3 and quality_retries < dcfg.max_quality_retries:
+                        # REVISE -- return needs_dispatch with feedback
+                        dispatched["status"] = "running"
+                        dispatched["_quality_retries"] = quality_retries + 1
+                        save_state(state, state_path)
+
+                        feedback = [
+                            f"{k}: {v:.2f}"
+                            for k, v in scores.items()
+                            if v < 0.7
+                        ]
+                        emit_event(
+                            log_path, "quality_gate_rejected",
+                            stage=dispatched["name"],
+                            verdict="revise",
+                            score=round(avg_score, 3),
+                            feedback=feedback,
+                        )
+
+                        revised_task = (
+                            f"{dcfg.command}\n\n"
+                            f"Quality feedback (attempt {quality_retries + 1}): "
+                            f"{'; '.join(feedback)}"
+                        )
+                        return _make_envelope(
+                            EnvelopeStatus.NEEDS_DISPATCH.value, pipeline_id,
+                            stage=dispatched["name"],
+                            agent_id=dcfg.agent_id or dcfg.agent or dispatched["name"],
+                            task=revised_task,
+                            parallel=False,
+                        )
+                    else:
+                        # FAIL -- mark failed immediately
+                        dispatched["status"] = "failed"
+                        dispatched["failure_class"] = "content"
+                        dispatched["error"] = (
+                            f"Quality gate FAIL: score {avg_score:.3f} "
+                            f"below threshold {dcfg.min_quality}"
+                        )
+                        save_state(state, state_path)
+                        emit_event(
+                            log_path, "quality_gate_rejected",
+                            stage=dispatched["name"],
+                            verdict="fail",
+                            score=round(avg_score, 3),
+                        )
+
+                # Continue execution from where we left off
+                config = load_config(self.config_path, args={"pipeline_id": pipeline_id})
+                return self._execute(config, state, state_path, log_path, run_dir, pipeline_id)
+
         # Reset failed/stalled stages to pending so they can be re-executed
         for s in state["stages"]:
             if s["status"] in ("failed", "stalled"):
@@ -483,6 +1086,31 @@ class PipelineRunner:
         # Re-load config with pipeline_id context
         config = load_config(self.config_path, args={"pipeline_id": pipeline_id})
         return self._execute(config, state, state_path, log_path, run_dir, pipeline_id)
+
+    def heartbeat(self, pipeline_id: str, stage: str, progress: str = "") -> dict:
+        """Update heartbeat for a running dispatched stage (US16)."""
+        config = load_config(self.config_path)
+        run_dir = self._run_dir(config, pipeline_id)
+        state_path = self._state_path(run_dir)
+        log_path = self._log_path(run_dir)
+
+        if not state_path.exists():
+            return {"status": "error", "error": f"Pipeline {pipeline_id} not found"}
+
+        state = load_state(state_path)
+        for s in state["stages"]:
+            if s["name"] == stage and s["status"] == "running":
+                s["last_heartbeat"] = _now_iso()
+                s["heartbeat_progress"] = progress
+                save_state(state, state_path)
+                emit_event(
+                    log_path, "heartbeat_received",
+                    stage=stage, progress=progress,
+                    pipeline_id=pipeline_id,
+                )
+                return {"status": "ok", "stage": stage, "progress": progress}
+
+        return {"status": "error", "error": f"Stage {stage} is not running"}
 
     def _skip_conditioned_stages(self, config: PipelineConfig, state: dict, rejected_stage: str) -> None:
         """Mark stages with conditions referencing rejected_stage as skipped."""
@@ -813,13 +1441,61 @@ class PipelineRunner:
                 else:
                     # Stuck — some stages can't run but not all done
                     # (e.g. waiting for a dep that failed)
+                    # US8: Adaptive replanning — if the blocker is an agent_dispatch
+                    # stage and there are remaining stages, offer replan
+                    failed_stages = [s for s in state["stages"] if s["status"] == "failed"]
+                    remaining_stages = [
+                        s["name"] for s in state["stages"]
+                        if s["status"] in ("pending",)
+                    ]
+                    if failed_stages and remaining_stages:
+                        f = failed_stages[0]
+                        f_cfg = stage_cfg_map.get(f["name"])
+                        if f_cfg and f_cfg.type == StageType.AGENT_DISPATCH:
+                            emit_event(log_path, "replan_requested",
+                                      stage=f["name"],
+                                      remaining_stages=remaining_stages,
+                                      pipeline_id=pipeline_id)
+                            return _make_envelope(
+                                EnvelopeStatus.NEEDS_REPLAN.value, pipeline_id,
+                                stage=f["name"],
+                                failure_context={
+                                    "failed_stage": f["name"],
+                                    "error": f.get("error", ""),
+                                    "failure_class": f.get("failure_class", ""),
+                                    "remaining_stages": remaining_stages,
+                                },
+                            )
                     break
 
             # --- US3: Wave dispatch — if multiple runnable command stages, run in parallel ---
-            # Filter out stages whose conditions are not met first
+            # Filter out stages whose thoroughness or conditions are not met first
+            current_thoroughness = self._current_thoroughness(
+                config, state["stages"], log_path=log_path
+            )
             runnable_filtered = []
             for rc in runnable:
-                if not self._condition_satisfied(rc, state["stages"]):
+                if not _thoroughness_satisfied(rc, current_thoroughness):
+                    self._update_stage_status(
+                        state,
+                        rc.name,
+                        "skipped",
+                        extra={
+                            "skip_reason": "thoroughness",
+                            "thoroughness_min": rc.thoroughness_min.value,
+                            "thoroughness_current": current_thoroughness.value,
+                        },
+                        state_path=state_path,
+                    )
+                    emit_event(
+                        log_path,
+                        "stage_skipped",
+                        stage=rc.name,
+                        reason="thoroughness",
+                        thoroughness_min=rc.thoroughness_min.value,
+                        current=current_thoroughness.value,
+                    )
+                elif not self._condition_satisfied(rc, state["stages"]):
                     self._update_stage_status(state, rc.name, "skipped",
                                               state_path=state_path)
                     emit_event(log_path, "stage_skipped", stage=rc.name,
@@ -829,6 +1505,41 @@ class PipelineRunner:
 
             if not runnable_filtered:
                 continue
+
+            dispatch_stages = [
+                s for s in runnable_filtered if s.type == StageType.AGENT_DISPATCH
+            ]
+            if len(dispatch_stages) > 1 and len(dispatch_stages) == len(runnable_filtered):
+                dispatches: list[dict] = []
+                emit_event(
+                    log_path, "wave_dispatched",
+                    pipeline_id=pipeline_id,
+                    stage_names=[s.name for s in dispatch_stages],
+                )
+                _dispatch_paths = _resolve_paths(dict(config.paths), pipeline_id)
+                _dispatch_artifacts = _dispatch_paths.get("artifacts", str(run_dir / "artifacts"))
+                for dispatch_stage in dispatch_stages:
+                    agent_id, task_desc, dispatch_data = self._build_dispatch_data(dispatch_stage, artifacts_path=_dispatch_artifacts)
+                    self._update_stage_status(
+                        state, dispatch_stage.name, "running", state_path=state_path
+                    )
+                    emit_event(
+                        log_path, "agent_dispatch_requested",
+                        stage=dispatch_stage.name,
+                        agent_id=agent_id,
+                        pipeline_id=pipeline_id,
+                    )
+                    dispatches.append(dispatch_data)
+                save_state(state, state_path)
+                return _make_envelope(
+                    EnvelopeStatus.NEEDS_DISPATCH.value, pipeline_id,
+                    stage=dispatch_stages[0].name,
+                    agent_id=dispatches[0]["agent_id"],
+                    task=dispatches[0]["task"],
+                    dispatches=dispatches,
+                    parallel=True,
+                    artifacts_path=_dispatch_artifacts,
+                )
 
             # Parallel execution for multiple command stages in the same wave
             command_stages = [
@@ -868,11 +1579,15 @@ class PipelineRunner:
                     _par_env: dict[str, str] = {
                         "CLAWPIPE_PIPELINE_ID": pipeline_id,
                         "CLAWPIPE_RUN_DIR": str(run_dir),
+                        "CLAWPIPE_STAGE_NAME": sc.name,
                     }
-                    for pk, pv in paths.items():
+                    _par_paths = _resolve_paths(dict(config.paths), pipeline_id)
+                    for pk, pv in _par_paths.items():
                         _par_env[f"CLAWPIPE_{pk.upper()}"] = str(pv)
                     for ak, av in (state.get("args") or {}).items():
                         _par_env[f"CLAWPIPE_{ak.upper()}"] = str(av)
+                    for ek, ev in (sc.env or {}).items():
+                        _par_env[str(ek)] = str(ev)
 
                     attempt_local = 0
                     while True:
@@ -880,23 +1595,33 @@ class PipelineRunner:
                         stage_start = time.monotonic()
                         result = execute_stage(
                             name=sc.name,
-                            command=sc.command or "",
+                            command=_resolve_runtime_command(
+                                sc.command,
+                                _par_paths,
+                                state.get("args") or {},
+                                pipeline_id,
+                            ),
                             timeout=timeout_local,
                             attempt=attempt_local,
-                            cwd=str(run_dir.parent.parent),
+                            cwd=self._workspace_cwd,
                             env=_par_env,
                         )
                         stage_duration = time.monotonic() - stage_start
 
                         if result.success:
                             # Output contract enforcement
-                            if sc.output_contract:
+                            if _is_contract_spec_path(sc.output_contract):
                                 contract_context = {
-                                    "artifacts": str(run_dir / "artifacts"),
-                                    "base": str(run_dir),
+                                    "artifacts": _par_paths.get("artifacts", str(run_dir / "artifacts")),
+                                    "base": _par_paths.get("base", str(run_dir)),
                                 }
                                 try:
-                                    run_contract_assertions(sc.output_contract, contract_context)
+                                    run_contract_assertions(
+                                        _resolve_template_path(
+                                            sc.output_contract, contract_context, pipeline_id
+                                        ) or sc.output_contract,
+                                        contract_context,
+                                    )
                                 except ContractViolation as e:
                                     return (sc.name, False, {"failure_class": FailureClass.CONTENT.value, "error": str(e)})
 
@@ -1075,7 +1800,7 @@ class PipelineRunner:
                         run_dir=run_dir,
                         log_path=log_path,
                         pipeline_id=pipeline_id,
-                        cwd=str(run_dir.parent.parent),
+                        cwd=self._workspace_cwd,
                     )
 
                     # Track reflection iterations
@@ -1132,90 +1857,208 @@ class PipelineRunner:
                         self._message_bus = _original_bus
                 continue
 
-            # Agent dispatch stage (v0.5.0 US3)
+            # Agent dispatch stage — needs_dispatch protocol (v0.6.0)
             if stage_cfg.type == StageType.AGENT_DISPATCH:
-                agent_id = stage_cfg.agent_id or stage_cfg.agent or stage_cfg.name
+                _single_paths = _resolve_paths(dict(config.paths), pipeline_id)
+                _single_artifacts = _single_paths.get("artifacts", str(run_dir / "artifacts"))
+                agent_id, task_desc, dispatch_data = self._build_dispatch_data(stage_cfg, artifacts_path=_single_artifacts)
                 self._update_stage_status(state, stage_cfg.name, "running",
                                           state_path=state_path)
-                emit_event(log_path, "agent_dispatched", stage=stage_cfg.name,
+                emit_event(log_path, "agent_dispatch_requested", stage=stage_cfg.name,
                           agent_id=agent_id, pipeline_id=pipeline_id)
+                save_state(state, state_path)
 
-                try:
-                    gateway_url = os.environ.get(
-                        "CLAWPIPE_GATEWAY_URL", "http://localhost:18789"
+                return _make_envelope(
+                    EnvelopeStatus.NEEDS_DISPATCH.value, pipeline_id,
+                    stage=stage_cfg.name,
+                    agent_id=agent_id,
+                    task=task_desc,
+                    dispatches=[dispatch_data],
+                    parallel=False,
+                    artifacts_path=_single_artifacts,
+                )
+
+            # Skill stage — invokes an OpenClaw skill via gateway tool (v0.9.0)
+            if stage_cfg.type == StageType.SKILL:
+                skill_name = stage_cfg.skill
+                _skill_paths = _resolve_paths(dict(config.paths), pipeline_id)
+                _skill_artifacts = _skill_paths.get("artifacts", str(run_dir / "artifacts"))
+                _resolved_output_contract = _resolve_template_path(
+                    stage_cfg.output_contract, _skill_paths, pipeline_id
+                )
+                # Resolve which agent executes this skill (v0.9.1)
+                # Pipeline YAML sets `agent:` on skill stages; fall back to
+                # creative-director for the beautify pipeline's design skills.
+                _skill_agent = stage_cfg.agent or stage_cfg.agent_id or "creative-director"
+                _skill_task = (
+                    f"Execute the '{skill_name}' skill for pipeline stage "
+                    f"'{stage_cfg.name}'. "
+                    f"Write output artifact to {_skill_artifacts}/{stage_cfg.name}.json"
+                )
+                skill_command = (
+                    f"openclaw agent --agent {_skill_agent} "
+                    f"--message {shlex.quote(_skill_task)} "
+                    f"--json --timeout {stage_cfg.timeout or 300}"
+                )
+                if stage_cfg.command:
+                    # Allow command override for custom invocation
+                    skill_command = _resolve_runtime_command(
+                        stage_cfg.command,
+                        _skill_paths,
+                        state.get("args") or {},
+                        pipeline_id,
                     )
-                    agent_timeout = (
-                        stage_cfg.timeout
-                        or config.defaults.get("timeout", 300)
-                    )
-                    result = dispatch_agent(
-                        agent_id=agent_id,
-                        task=stage_cfg.command or f"Execute stage {stage_cfg.name}",
-                        pipeline_id=pipeline_id,
-                        timeout=agent_timeout,
-                        gateway_url=gateway_url,
-                    )
-                    self._update_stage_status(state, stage_cfg.name, "completed",
-                                              state_path=state_path)
-                    emit_event(log_path, "agent_completed", stage=stage_cfg.name,
-                              agent_id=agent_id,
-                              stdout=result.stdout, duration_s=result.duration_s)
-                except RuntimeError:
-                    # Fallback to command execution
-                    emit_event(log_path, "agent_fallback", stage=stage_cfg.name,
-                              agent_id=agent_id, pipeline_id=pipeline_id)
-                    fallback_cmd = stage_cfg.command or ""
-                    if fallback_cmd:
-                        fallback_timeout = (
-                            stage_cfg.timeout
-                            or config.defaults.get("timeout", 300)
+
+                self._update_stage_status(state, stage_cfg.name, "running",
+                                          state_path=state_path)
+                emit_event(log_path, "stage_started", stage=stage_cfg.name,
+                          attempt=1, skill=skill_name)
+
+                result = execute_stage(
+                    name=stage_cfg.name,
+                    command=skill_command,
+                    timeout=stage_cfg.timeout or 300,
+                    cwd=self._workspace_cwd,
+                    env={"CLAWPIPE_PIPELINE_ID": pipeline_id,
+                         "CLAWPIPE_RUN_DIR": str(run_dir),
+                         "CLAWPIPE_ARTIFACTS": _skill_artifacts,
+                         "CLAWPIPE_SKILL": skill_name,
+                         "CLAWPIPE_STAGE_NAME": stage_cfg.name,
+                         **(
+                             {"CLAWPIPE_OUTPUT_CONTRACT": _resolved_output_contract}
+                             if _resolved_output_contract else {}
+                         ),
+                         **{str(k): str(v) for k, v in (stage_cfg.env or {}).items()}},
+                )
+
+                # Read structured output artifact if it exists
+                _stage_output = None
+                _artifact_candidates: list[Path] = []
+                if _resolved_output_contract and _resolved_output_contract.endswith(".json"):
+                    _artifact_candidates.append(Path(_resolved_output_contract))
+                _artifact_candidates.append(Path(_skill_artifacts) / f"{stage_cfg.name}.json")
+                for _artifact_path in _artifact_candidates:
+                    if not _artifact_path.exists():
+                        continue
+                    try:
+                        _stage_output = json.loads(_artifact_path.read_text())
+                        break
+                    except (json.JSONDecodeError, OSError) as _exc:
+                        emit_event(
+                            log_path,
+                            "artifact_parse_error",
+                            stage=stage_cfg.name,
+                            error=str(_exc)[:200],
+                            artifact=str(_artifact_path),
                         )
-                        result = execute_stage(
-                            name=stage_cfg.name,
-                            command=fallback_cmd,
-                            timeout=fallback_timeout,
-                            attempt=1,
-                            cwd=str(run_dir.parent.parent),
-                        )
-                        if result.success:
-                            self._update_stage_status(state, stage_cfg.name, "completed",
-                                                      state_path=state_path)
-                            emit_event(log_path, "stage_completed", stage=stage_cfg.name,
-                                      stdout=result.stdout, duration_s=result.duration_s)
-                        else:
-                            failure_class = classify_failure(result.exit_code, result.stderr)
+
+                if result.exit_code == 0:
+                    if (
+                        _is_contract_spec_path(stage_cfg.output_contract)
+                        and _resolved_output_contract
+                        and Path(_resolved_output_contract).exists()
+                    ):
+                        contract_context = {
+                            "artifacts": _skill_artifacts,
+                            "base": str(run_dir),
+                        }
+                        try:
+                            run_contract_assertions(stage_cfg.output_contract, contract_context)
+                        except ContractViolation as e:
                             self._update_stage_status(
                                 state, stage_cfg.name, "failed",
-                                extra={"failure_class": failure_class,
-                                       "error": result.stderr.strip() or result.stdout.strip()},
+                                extra={
+                                    "error": str(e),
+                                    "failure_class": FailureClass.CONTENT.value,
+                                    **({"output": _stage_output} if _stage_output else {}),
+                                },
                                 state_path=state_path,
                             )
                             emit_event(log_path, "stage_failed", stage=stage_cfg.name,
-                                      failure_class=failure_class, error=result.stderr)
-                    else:
-                        self._update_stage_status(
-                            state, stage_cfg.name, "failed",
-                            extra={"failure_class": FailureClass.EXTERNAL.value,
-                                   "error": "Agent dispatch failed and no fallback command"},
-                            state_path=state_path,
-                        )
-                        emit_event(log_path, "stage_failed", stage=stage_cfg.name,
-                                  failure_class=FailureClass.EXTERNAL.value,
-                                  error="Agent dispatch failed and no fallback command")
-                except Exception as e:
-                    # Timeout or other unexpected failure
-                    emit_event(log_path, "agent_timeout", stage=stage_cfg.name,
-                              agent_id=agent_id, pipeline_id=pipeline_id,
-                              error=str(e))
+                                      error=str(e)[:200])
+                            save_state(state, state_path)
+                            continue
+
+                    self._update_stage_status(
+                        state, stage_cfg.name, "completed",
+                        extra={"output": _stage_output} if _stage_output else {},
+                        state_path=state_path,
+                    )
+                    emit_event(log_path, "stage_completed", stage=stage_cfg.name,
+                              duration_s=result.duration_s)
+                else:
+                    fc = classify_failure(result.exit_code, result.stderr or result.stdout)
                     self._update_stage_status(
                         state, stage_cfg.name, "failed",
-                        extra={"failure_class": FailureClass.EXTERNAL.value,
-                               "error": f"Agent dispatch error: {e}"},
+                        extra={"error": result.stderr[:500], "failure_class": fc,
+                               "output": _stage_output} if _stage_output else
+                              {"error": result.stderr[:500], "failure_class": fc},
                         state_path=state_path,
                     )
                     emit_event(log_path, "stage_failed", stage=stage_cfg.name,
-                              failure_class=FailureClass.EXTERNAL.value,
-                              error=str(e))
+                              error=result.stderr[:200])
+                save_state(state, state_path)
+                continue
+
+            # Rubric stage — evaluates quality scores against a rubric (v0.9.0)
+            if stage_cfg.type == StageType.RUBRIC:
+                from clawpipe.rubric import load_rubric, evaluate_rubric
+
+                self._update_stage_status(state, stage_cfg.name, "running",
+                                          state_path=state_path)
+                emit_event(log_path, "stage_started", stage=stage_cfg.name, attempt=1)
+
+                try:
+                    rubric = load_rubric(stage_cfg.rubric_path)
+
+                    # Read scores from the preceding stage's output artifact
+                    scores = {}
+                    for dep_name in (stage_cfg.depends_on or []):
+                        dep_state = next(
+                            (s for s in state["stages"] if s["name"] == dep_name), None
+                        )
+                        if dep_state and dep_state.get("output"):
+                            dep_output = dep_state["output"]
+                            # Look for a "dimensions" key with numeric scores
+                            if isinstance(dep_output, dict) and "dimensions" in dep_output:
+                                scores = dep_output["dimensions"]
+                                break
+
+                    if not scores:
+                        raise ValueError(
+                            f"Rubric stage '{stage_cfg.name}': no scores found in "
+                            f"dependency outputs ({stage_cfg.depends_on})"
+                        )
+
+                    rubric_result = evaluate_rubric(rubric, scores)
+
+                    self._update_stage_status(
+                        state, stage_cfg.name, "completed",
+                        extra={
+                            "output": {
+                                "composite_score": rubric_result.composite_score,
+                                "passed": rubric_result.passed,
+                                "verdict": "pass" if rubric_result.passed else "fail",
+                                "criterion_results": {
+                                    cr.name: {"score": cr.score, "passed": cr.passed}
+                                    for cr in rubric_result.criteria_results
+                                },
+                            }
+                        },
+                        state_path=state_path,
+                    )
+                    emit_event(log_path, "rubric_evaluated", stage=stage_cfg.name,
+                              composite=rubric_result.composite_score,
+                              passed=rubric_result.passed)
+                except Exception as e:
+                    self._update_stage_status(
+                        state, stage_cfg.name, "failed",
+                        extra={"error": str(e)[:500]},
+                        state_path=state_path,
+                    )
+                    emit_event(log_path, "stage_failed", stage=stage_cfg.name,
+                              error=str(e)[:200])
+                save_state(state, state_path)
                 continue
 
             # Approval gate
@@ -1355,14 +2198,18 @@ class PipelineRunner:
             _pipeline_env: dict[str, str] = {
                 "CLAWPIPE_PIPELINE_ID": pipeline_id,
                 "CLAWPIPE_RUN_DIR": str(run_dir),
-                "CLAWPIPE_CONFIG_PATH": str(self._config_path or ""),
+                "CLAWPIPE_CONFIG_PATH": str(self.config_path or ""),
+                "CLAWPIPE_STAGE_NAME": stage_cfg.name,
             }
             # Add resolved path vars
-            for pk, pv in paths.items():
+            _seq_paths = _resolve_paths(dict(config.paths), pipeline_id)
+            for pk, pv in _seq_paths.items():
                 _pipeline_env[f"CLAWPIPE_{pk.upper()}"] = str(pv)
             # Add args as env vars
             for ak, av in (state.get("args") or {}).items():
                 _pipeline_env[f"CLAWPIPE_{ak.upper()}"] = str(av)
+            for ek, ev in (stage_cfg.env or {}).items():
+                _pipeline_env[str(ek)] = str(ev)
             _combined_env = {**_pipeline_env, **rag_env, **msg_env}
 
             attempt = 0
@@ -1386,37 +2233,52 @@ class PipelineRunner:
                             run_dir=run_dir,
                             log_path=log_path,
                             pipeline_id=pipeline_id,
-                            cwd=str(run_dir.parent.parent),
+                            cwd=self._workspace_cwd,
                             max_iterations=_max_iter,
                         )
                     except Exception as _react_err:
                         result = execute_stage(
                             name=stage_cfg.name,
-                            command=stage_cfg.command or "",
+                            command=_resolve_runtime_command(
+                                stage_cfg.command,
+                                _seq_paths,
+                                state.get("args") or {},
+                                pipeline_id,
+                            ),
                             timeout=timeout,
                             attempt=attempt,
-                            cwd=str(run_dir.parent.parent),
+                            cwd=self._workspace_cwd,
                             env=_combined_env,
                         )
                 else:
                     result = execute_stage(
                         name=stage_cfg.name,
-                        command=stage_cfg.command or "",
+                        command=_resolve_runtime_command(
+                            stage_cfg.command,
+                            _seq_paths,
+                            state.get("args") or {},
+                            pipeline_id,
+                        ),
                         timeout=timeout,
                         attempt=attempt,
-                        cwd=str(run_dir.parent.parent),
+                        cwd=self._workspace_cwd,
                         env=_combined_env,
                     )
 
                 if result.success:
                     # Output contract enforcement (T034, T039)
-                    if stage_cfg.output_contract:
+                    if _is_contract_spec_path(stage_cfg.output_contract):
                         contract_context = {
-                            "artifacts": str(run_dir / "artifacts"),
-                            "base": str(run_dir),
+                            "artifacts": _seq_paths.get("artifacts", str(run_dir / "artifacts")),
+                            "base": _seq_paths.get("base", str(run_dir)),
                         }
                         try:
-                            run_contract_assertions(stage_cfg.output_contract, contract_context)
+                            run_contract_assertions(
+                                _resolve_template_path(
+                                    stage_cfg.output_contract, contract_context, pipeline_id
+                                ) or stage_cfg.output_contract,
+                                contract_context,
+                            )
                         except ContractViolation as e:
                             self._update_stage_status(
                                 state, stage_cfg.name, "failed",

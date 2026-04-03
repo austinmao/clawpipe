@@ -116,6 +116,26 @@ def test_healthy_pipeline_not_stalled(tmp_path):
     assert result == []
 
 
+def test_recent_heartbeat_prevents_stall(tmp_path):
+    """A long-running stage with a recent heartbeat is not considered stalled."""
+    run_dir = tmp_path / "runs" / "run-heartbeat"
+    started_at = _utcnow() - timedelta(seconds=300)
+    state = _make_state(
+        pipeline_id="run-heartbeat",
+        stage_name="dispatch",
+        stage_status="running",
+        started_at=started_at,
+        timeout=60,
+        stall_multiplier=2.0,
+    )
+    state["stages"][0]["last_heartbeat"] = _iso(_utcnow() - timedelta(seconds=5))
+    _write_state(run_dir, state)
+
+    result = check_stalled(runs_dir=tmp_path / "runs", stall_multiplier=2.0)
+
+    assert result == []
+
+
 # ---------------------------------------------------------------------------
 # Stalled pipeline detection
 # ---------------------------------------------------------------------------

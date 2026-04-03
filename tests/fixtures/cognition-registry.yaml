@@ -1,0 +1,8 @@
+extended:
+  model: claude-opus-4-6
+  reasoning_effort: high
+standard:
+  model: claude-sonnet-4-6
+simple:
+  model: claude-haiku-4-5
+  reasoning_effort: low

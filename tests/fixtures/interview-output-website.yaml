@@ -1,0 +1,8 @@
+type: website
+target_url: https://example.com
+interview_template: website-single-page
+answers:
+  brand_name: Example Corp
+  primary_color: "#4A90D9"
+  deploy: true
+  seo: true

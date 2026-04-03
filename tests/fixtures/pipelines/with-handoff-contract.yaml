@@ -1,0 +1,30 @@
+pipeline:
+  name: test-handoff-contract
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 0
+  backoff: none
+stages:
+  - name: generate-copy
+    type: agent_dispatch
+    agent_id: copywriter
+    command: "Write 500-word welcome email with CTA"
+    handoff_contract:
+      binding:
+        max_words: 500
+        tone: "warm, professional"
+        must_include: ["Register Now"]
+      delegated:
+        subject_line: true
+        metaphor_choice: true
+      verification:
+        - type: word_count_max
+          value: 500
+        - type: contains
+          value: "Register Now"
+    fallback_agent_id: content-seo
+    min_quality: 0.7
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"
