@@ -1,0 +1,9 @@
+type: campaign-newsletter
+topic: "Spring Equinox"
+send_date: "2026-04-01"
+campaign_slug: spring-equinox
+interview_template: campaign-newsletter
+answers:
+  topic: "Spring Equinox"
+  send_date: "2026-04-01"
+  campaign_slug: spring-equinox

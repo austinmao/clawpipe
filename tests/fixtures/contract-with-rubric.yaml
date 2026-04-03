@@ -1,0 +1,22 @@
+required_keys:
+  - subject
+  - preview_text
+  - body
+  - cta
+rubric:
+  brand_voice:
+    weight: 0.3
+    description: "Warm, grounded, science-forward. No prohibited language."
+  clarity:
+    weight: 0.2
+    description: "Clear, concise, no jargon. Under word limit."
+  emotional_hook:
+    weight: 0.2
+    description: "Opens with reader-felt experience, not product pitch."
+  cta_strength:
+    weight: 0.15
+    description: "Specific, benefit-driven, single clear action."
+  humanizer:
+    weight: 0.15
+    description: "Reads like a human wrote it. No AI cadence patterns."
+pass_score: 85

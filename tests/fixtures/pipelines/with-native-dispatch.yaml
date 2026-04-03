@@ -1,0 +1,23 @@
+pipeline:
+  name: test-native-dispatch
+  version: "1.0"
+defaults:
+  timeout: 30
+  max_retries: 0
+  backoff: none
+stages:
+  - name: fetch-data
+    command: echo "data fetched"
+  - name: generate-copy
+    type: agent_dispatch
+    agent_id: copywriter
+    command: "Write welcome email for retreat"
+    depends_on:
+      - fetch-data
+  - name: deploy
+    command: echo "deployed"
+    depends_on:
+      - generate-copy
+paths:
+  base: "${base_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"

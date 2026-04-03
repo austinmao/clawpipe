@@ -1,0 +1,5 @@
+type: campaign-newsletter
+campaign_slug: minimal-test
+interview_template: campaign-newsletter
+answers:
+  campaign_slug: minimal-test
