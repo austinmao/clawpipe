@@ -18,7 +18,12 @@ from typing import Any, Optional
 import yaml
 
 from clawpipe.config import load_config
-from clawpipe.contracts import ContractViolation, run_contract_assertions
+from clawpipe.contracts import (
+    ContractViolation,
+    extract_meaningful_content,
+    run_contract_assertions,
+    verify_output_format,
+)
 from clawpipe.dag import compute_execution_waves
 from clawpipe.event_log import emit_event
 from clawpipe.guardrails import evaluate_all_guardrails
@@ -29,6 +34,7 @@ from clawpipe.models import (
     FailureClass,
     GuardrailOnFail,
     GuardrailScope,
+    OutputFormat,
     PipelineConfig,
     StageStatus,
     StageType,
@@ -46,15 +52,23 @@ def _now_iso() -> str:
 
 def _resolve_paths(paths: dict, pipeline_id: str) -> dict:
     """Resolve ${pipeline_id} and ${base} references in path templates."""
-    resolved: dict[str, str] = {}
-    ctx = {"pipeline_id": pipeline_id}
-    for key, template in paths.items():
-        val = template
-        # Resolve in dependency order: use already-resolved keys
-        for rk, rv in resolved.items():
-            val = val.replace(f"${{{rk}}}", rv)
-        val = val.replace("${pipeline_id}", pipeline_id)
-        resolved[key] = val
+    resolved: dict[str, str] = {
+        key: template.replace("${pipeline_id}", pipeline_id)
+        for key, template in paths.items()
+    }
+    for _ in range(max(len(resolved), 1)):
+        changed = False
+        for key, value in list(resolved.items()):
+            new_value = value
+            for other_key, other_value in resolved.items():
+                if other_key == key:
+                    continue
+                new_value = new_value.replace(f"${{{other_key}}}", other_value)
+            if new_value != value:
+                resolved[key] = new_value
+                changed = True
+        if not changed:
+            break
     return resolved
 
 
@@ -87,12 +101,51 @@ def _resolve_runtime_command(
     return resolved
 
 
+def _resolve_skill_md_path(skill_name: str, workspace_cwd: str | None = None) -> str | None:
+    """Return an explicit SKILL.md path when the managed skill exists locally."""
+    managed_root = os.getenv("OPENCLAW_MANAGED_SKILLS_DIR")
+    candidates: list[Path] = []
+    if managed_root:
+        candidates.append(Path(managed_root) / skill_name / "SKILL.md")
+    candidates.append(Path.home() / ".openclaw" / "skills" / skill_name / "SKILL.md")
+    if workspace_cwd:
+        workspace = Path(workspace_cwd)
+        candidates.append(workspace / "skills" / skill_name / "SKILL.md")
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
 def _is_contract_spec_path(path: str | None) -> bool:
     """Return True when the output_contract points to a YAML contract spec."""
     if not path:
         return False
     lowered = path.lower()
-    return lowered.endswith(".yaml") or lowered.endswith(".yml")
+    return ("${" not in path) and (lowered.endswith(".yaml") or lowered.endswith(".yml"))
+
+
+def _is_html_transform_stage(stage_cfg: StageConfig) -> bool:
+    """Return True when a skill stage should rewrite existing HTML (imp-* stages)."""
+    return stage_cfg.name.startswith("imp-")
+
+
+def _is_html_generate_stage(stage_cfg: StageConfig) -> bool:
+    """Return True when a skill stage should create HTML from scratch."""
+    return (
+        not stage_cfg.name.startswith("imp-")
+        and stage_cfg.output_format == OutputFormat.HTML
+    )
+
+
+def _inline_budget(stage_cfg: StageConfig, dependency_count: int) -> tuple[int, int]:
+    """Compute total/per-dependency inline budgets for prior artifacts."""
+    max_total_inline = stage_cfg.inline_limit if stage_cfg.inline_limit is not None else 12000
+    if stage_cfg.inline_limit is not None and stage_cfg.inline_limit > 0:
+        per_dep_limit = max_total_inline // max(dependency_count, 1)
+    else:
+        per_dep_limit = min(4000, max_total_inline // max(dependency_count, 1))
+    return max_total_inline, per_dep_limit
 
 
 def _resolve_json_path(data: dict[str, Any] | None, path: str) -> Any | None:
@@ -495,53 +548,62 @@ class PipelineRunner:
     _ARTIFACT_REF_RE = re.compile(
         r"\$CLAWPIPE_ARTIFACTS/([a-zA-Z0-9_-]+)/output\.yaml"
     )
+    _ARTIFACT_FLAT_RE = re.compile(
+        r"\$CLAWPIPE_ARTIFACTS/([a-zA-Z0-9_.-]+)(?=$|[^/A-Za-z0-9_.-])"
+    )
 
     def _resolve_artifact_refs(
-        self, task_desc: str, artifacts_path: str | None
+        self, task_desc: str, artifacts_path: str | None,
+        max_chars_per_ref: int = 4000,
     ) -> str:
         """Replace ``$CLAWPIPE_ARTIFACTS/<stage>/output.yaml`` refs with content.
 
         Reads the actual artifact file, extracts meaningful content from JSON
-        envelopes, and inlines it into the task description (truncated at 4000
-        chars per reference).
+        envelopes, and inlines it into the task description (truncated at
+        *max_chars_per_ref* chars per reference).
         """
         if not artifacts_path:
             return task_desc
 
         from clawpipe.contracts import extract_meaningful_content
 
-        refs: list[tuple[str, str]] = []
+        refs: list[tuple[str, Path, str]] = []
         for match in self._ARTIFACT_REF_RE.finditer(task_desc):
-            refs.append((match.group(0), match.group(1)))
+            stage_name = match.group(1)
+            refs.append(
+                (stage_name, Path(artifacts_path) / stage_name / "output.yaml", stage_name)
+            )
+        for match in self._ARTIFACT_FLAT_RE.finditer(task_desc):
+            filename = match.group(1)
+            refs.append((filename, Path(artifacts_path) / filename, filename))
 
         if not refs:
             return task_desc
 
         suffix_parts: list[str] = []
-        for _ref_str, stage_name in refs:
-            file_path = Path(artifacts_path) / stage_name / "output.yaml"
+        for label, file_path, heading in refs:
             if not file_path.exists():
                 suffix_parts.append(
-                    f"\n### {stage_name}: [not yet available — file not found]"
+                    f"\n### {heading}: [not yet available — file not found]"
                 )
                 continue
             try:
                 raw = file_path.read_text()
-            except Exception:
+            except (OSError, UnicodeDecodeError):
                 suffix_parts.append(
-                    f"\n### {stage_name}: [error reading artifact file]"
+                    f"\n### {heading}: [error reading artifact file]"
                 )
                 continue
             # Binary content check
             if "\x00" in raw:
                 suffix_parts.append(
-                    f"\n### {stage_name}: [binary content — cannot inline]"
+                    f"\n### {heading}: [binary content — cannot inline]"
                 )
                 continue
             meaningful = extract_meaningful_content(raw)
-            if len(meaningful) > 4000:
-                meaningful = meaningful[:4000] + "\n[truncated at 4000 chars]"
-            suffix_parts.append(f"\n### {stage_name} output:\n{meaningful}")
+            if len(meaningful) > max_chars_per_ref:
+                meaningful = meaningful[:max_chars_per_ref] + f"\n[truncated at {max_chars_per_ref} chars]"
+            suffix_parts.append(f"\n### {label} output:\n{meaningful}")
 
         if suffix_parts:
             task_desc += (
@@ -563,7 +625,8 @@ class PipelineRunner:
         agent_id = stage_cfg.agent_id or stage_cfg.agent or stage_cfg.name
         task_desc = stage_cfg.command or f"Execute stage {stage_cfg.name}"
         # v0.8.0 — resolve artifact references in task description
-        task_desc = self._resolve_artifact_refs(task_desc, artifacts_path)
+        _ref_limit = stage_cfg.inline_limit if stage_cfg.inline_limit else 4000
+        task_desc = self._resolve_artifact_refs(task_desc, artifacts_path, max_chars_per_ref=_ref_limit)
         dispatch_data: dict[str, object] = {
             "agent_id": agent_id,
             "task": task_desc,
@@ -1890,15 +1953,163 @@ class PipelineRunner:
                 # Pipeline YAML sets `agent:` on skill stages; fall back to
                 # creative-director for the beautify pipeline's design skills.
                 _skill_agent = stage_cfg.agent or stage_cfg.agent_id or "creative-director"
-                _skill_task = (
-                    f"Execute the '{skill_name}' skill for pipeline stage "
-                    f"'{stage_cfg.name}'. "
-                    f"Write output artifact to {_skill_artifacts}/{stage_cfg.name}.json"
+                # v0.9.4: Resolve the managed SKILL.md path up front so the
+                # agent can open it directly instead of shelling out to `find`,
+                # which trips native exec approvals during live gateway runs.
+                _skill_md_path = _resolve_skill_md_path(
+                    skill_name, workspace_cwd=self._workspace_cwd
                 )
+                _rule_1 = (
+                    f"1. Open and follow this exact SKILL.md directly: {_skill_md_path}.\n"
+                    f"   Do not search for it with shell commands.\n"
+                    if _skill_md_path
+                    else f"1. Find the SKILL.md file for /{skill_name} and follow it directly.\n"
+                )
+                _skill_task = (
+                    f"/{skill_name}\n\n"
+                    f"You are executing this skill as part of the beautify pipeline "
+                    f"(stage: '{stage_cfg.name}').\n\n"
+                    f"EXECUTION RULES:\n"
+                    f"{_rule_1}"
+                    f"2. You ARE the agent executing this skill. Do not dispatch, delegate, "
+                    f"or call any webhook.\n"
+                    f"3. Return your output as structured data (JSON for analysis stages, "
+                    f"HTML for generate stages).\n"
+                    f"4. Do NOT wrap your response in conversational text. Return ONLY "
+                    f"the skill output.\n"
+                )
+                if _is_html_transform_stage(stage_cfg):
+                    _pipeline_preamble = (
+                        "PIPELINE TRANSFORM MODE — READ THIS FIRST:\n"
+                        "You are transforming HTML in an automated pipeline.\n"
+                        "The current HTML page is in PRIOR STAGE OUTPUTS below.\n\n"
+                        "CRITICAL OVERRIDES:\n"
+                        "- SKIP 'MANDATORY PREPARATION' and '/frontend-design' invocation.\n"
+                        "- SKIP 'Context Gathering Protocol'. That context is NOT available.\n"
+                        "- Apply this skill's design improvements DIRECTLY to the HTML.\n"
+                        "- Return the COMPLETE modified HTML page (<!DOCTYPE html> to </html>).\n"
+                        "- Do NOT return JSON, analysis, critique, or improvement reports.\n"
+                        "- Do NOT wrap output in markdown code blocks or conversational text.\n"
+                        "- Do NOT truncate. Return the FULL page with your changes applied.\n"
+                        "- If you see 'Don't fix issues — document them', IGNORE that.\n"
+                        "  In pipeline mode, you MUST fix issues directly in the HTML.\n\n"
+                    )
+                    _skill_task = (
+                        _pipeline_preamble
+                        + f"/{skill_name}\n\n"
+                        + f"You are executing this skill as part of the beautify pipeline "
+                        + f"(stage: '{stage_cfg.name}').\n\n"
+                        + "EXECUTION RULES:\n"
+                        + f"{_rule_1}"
+                        + "2. You ARE the agent. Do not dispatch or delegate.\n"
+                        + "3. Return the COMPLETE modified HTML page. NOT JSON.\n"
+                        + "4. Do NOT wrap response in conversational text or code blocks.\n"
+                        + "5. Do NOT write files, make git commits, or use shell commands.\n"
+                    )
+                elif _is_html_generate_stage(stage_cfg):
+                    _generate_preamble = (
+                        "PIPELINE GENERATE MODE — READ THIS FIRST:\n"
+                        "You are generating a complete HTML page in an automated pipeline.\n"
+                        "Design context (brand, images, creative brief) is in PRIOR STAGE "
+                        "OUTPUTS below.\n\n"
+                        "CRITICAL OVERRIDES:\n"
+                        "- Return the COMPLETE HTML page (<!DOCTYPE html> to </html>).\n"
+                        "- Do NOT return JSON, analysis, critique, or improvement reports.\n"
+                        "- Do NOT wrap output in markdown code blocks or conversational text.\n"
+                        "- Do NOT truncate. Return the FULL page.\n"
+                        "- Do NOT write files, make git commits, or use shell commands.\n\n"
+                    )
+                    _skill_task = (
+                        _generate_preamble
+                        + f"/{skill_name}\n\n"
+                        + f"You are executing this skill as part of the beautify pipeline "
+                        + f"(stage: '{stage_cfg.name}').\n\n"
+                        + "EXECUTION RULES:\n"
+                        + f"{_rule_1}"
+                        + "2. You ARE the agent. Do not dispatch or delegate.\n"
+                        + "3. Return the COMPLETE HTML page. NOT JSON.\n"
+                        + "4. Do NOT wrap response in conversational text or code blocks.\n"
+                        + "5. Do NOT write files, make git commits, or use shell commands.\n"
+                    )
+                # v0.9.2: Inline prior stage artifacts into the task message
+                # so the gateway agent has context from completed dependencies.
+                _dep_artifacts = []
+                _total_inline_len = 0
+                _num_deps = len(stage_cfg.depends_on or [])
+                _max_total_inline, _per_dep_limit = _inline_budget(stage_cfg, _num_deps)
+                for dep_name in (stage_cfg.depends_on or []):
+                    dep_stage = next(
+                        (s for s in state["stages"] if s["name"] == dep_name),
+                        None,
+                    )
+                    if dep_stage and dep_stage.get("status") == "completed":
+                        # Try the output_contract path first, then stage_name.json
+                        _dep_cfg = next(
+                            (s for s in config.stages if s.name == dep_name), None
+                        )
+                        _candidates = []
+                        if _dep_cfg and _dep_cfg.output_contract:
+                            _dep_contract = _resolve_template_path(
+                                _dep_cfg.output_contract, _skill_paths, pipeline_id
+                            )
+                            if _dep_contract:
+                                _candidates.append(Path(_dep_contract))
+                        _candidates.append(
+                            Path(_skill_artifacts) / f"{dep_name}.json"
+                        )
+                        for _cand in _candidates:
+                            if _cand.exists():
+                                try:
+                                    _dep_content = _cand.read_text()
+                                    _dep_meaningful = extract_meaningful_content(
+                                        _dep_content
+                                    )
+                                    if len(_dep_meaningful) > _per_dep_limit:
+                                        _dep_meaningful = (
+                                            _dep_meaningful[:_per_dep_limit]
+                                            + "\n[truncated]"
+                                        )
+                                    remaining_budget = _max_total_inline - _total_inline_len
+                                    if remaining_budget <= 0:
+                                        break
+                                    if len(_dep_meaningful) > remaining_budget:
+                                        _dep_meaningful = (
+                                            _dep_meaningful[:remaining_budget]
+                                            + "\n[truncated]"
+                                        )
+                                    _dep_artifacts.append(
+                                        f"\n### {dep_name} output:\n"
+                                        f"{_dep_meaningful}"
+                                    )
+                                    _total_inline_len += len(_dep_meaningful)
+                                except Exception:
+                                    pass
+                                break
+                if _dep_artifacts:
+                    _skill_task += (
+                        "\n\n--- PRIOR STAGE OUTPUTS ---"
+                        + "".join(_dep_artifacts)
+                    )
+                _thinking_agents = {
+                    "creative-director",
+                    "frontend-engineer",
+                    "brand-designer",
+                }
+                _thinking_flag = (
+                    " --thinking medium" if _skill_agent in _thinking_agents else ""
+                )
+                # v0.9.5: Isolate each stage into its own session to prevent
+                # cross-contamination from prior agent conversations.
+                _stage_state = next(
+                    (s for s in state["stages"] if s["name"] == stage_cfg.name), {}
+                )
+                _stage_attempt = _stage_state.get("attempt", 1)
+                _session_id = f"clawpipe-{pipeline_id}-{stage_cfg.name}-attempt-{_stage_attempt}"
                 skill_command = (
                     f"openclaw agent --agent {_skill_agent} "
+                    f"--session-id {shlex.quote(_session_id)} "
                     f"--message {shlex.quote(_skill_task)} "
-                    f"--json --timeout {stage_cfg.timeout or 300}"
+                    f"--json{_thinking_flag} --timeout {stage_cfg.timeout or 300}"
                 )
                 if stage_cfg.command:
                     # Allow command override for custom invocation
@@ -1931,12 +2142,49 @@ class PipelineRunner:
                          **{str(k): str(v) for k, v in (stage_cfg.env or {}).items()}},
                 )
 
+                _ext = "html" if stage_cfg.output_format == OutputFormat.HTML else "json"
+                if result.exit_code == 0 and result.stdout.strip():
+                    _extracted = extract_meaningful_content(result.stdout)
+                    if _extracted:
+                        Path(_skill_artifacts).mkdir(parents=True, exist_ok=True)
+                        _default_artifact = Path(_skill_artifacts) / f"{stage_cfg.name}.{_ext}"
+                        _default_artifact.write_text(_extracted)
+                        if (
+                            _resolved_output_contract
+                            and str(_default_artifact) != _resolved_output_contract
+                        ):
+                            _contract_path = Path(_resolved_output_contract)
+                            _contract_path.parent.mkdir(parents=True, exist_ok=True)
+                            _contract_path.write_text(_extracted)
+                        emit_event(
+                            log_path,
+                            "artifact_extracted_from_stdout",
+                            stage=stage_cfg.name,
+                            length=len(_extracted),
+                        )
+
+                # v0.9.6: Verify output format when declared
+                if result.exit_code == 0 and stage_cfg.output_format:
+                    _verify_path = Path(_skill_artifacts) / f"{stage_cfg.name}.{_ext}"
+                    if _verify_path.exists():
+                        _format_violations = verify_output_format(
+                            _verify_path.read_text(), stage_cfg.output_format.value
+                        )
+                        if _format_violations:
+                            emit_event(
+                                log_path,
+                                "output_format_mismatch",
+                                stage=stage_cfg.name,
+                                expected=stage_cfg.output_format.value,
+                                violations=_format_violations[:3],
+                            )
+
                 # Read structured output artifact if it exists
                 _stage_output = None
                 _artifact_candidates: list[Path] = []
                 if _resolved_output_contract and _resolved_output_contract.endswith(".json"):
                     _artifact_candidates.append(Path(_resolved_output_contract))
-                _artifact_candidates.append(Path(_skill_artifacts) / f"{stage_cfg.name}.json")
+                _artifact_candidates.append(Path(_skill_artifacts) / f"{stage_cfg.name}.{_ext}")
                 for _artifact_path in _artifact_candidates:
                     if not _artifact_path.exists():
                         continue

@@ -189,6 +189,7 @@ def test_load_beautify_v2_pipeline():
     config = load_config(config_path, pipeline_id="beautify-v2-test")
 
     stage_names = {stage.name for stage in config.stages}
+    assert "html-preprocess" in stage_names
     assert "image-generate" in stage_names
     assert "select-winner" in stage_names
     assert "generate-variant-2" in stage_names
@@ -200,9 +201,18 @@ def test_load_beautify_v2_pipeline():
     variant_3 = next(stage for stage in config.stages if stage.name == "generate-variant-3")
     assert variant_2.env == {"VARIANT_SEED": "2"}
     assert variant_3.env == {"VARIANT_SEED": "3"}
+    assert variant_2.output_format.value == "html"
+    assert variant_3.output_format.value == "html"
 
     regen_stage = next(stage for stage in config.stages if stage.name == "regenerate-1")
     assert regen_stage.condition == "$taste-gate-1.output.composite_score < 0.65"
+
+    assess_stage = next(stage for stage in config.stages if stage.name == "assess")
+    assert assess_stage.depends_on == ["brand-extract", "html-preprocess"]
+
+    imp_audit = next(stage for stage in config.stages if stage.name == "imp-audit")
+    assert imp_audit.output_format.value == "html"
+    assert imp_audit.inline_limit == 150000
 
 
 # ---------------------------------------------------------------------------

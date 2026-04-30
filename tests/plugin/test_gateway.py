@@ -149,7 +149,13 @@ class TestResumeAction:
             })
 
         MockRunner.assert_called_once_with("/tmp/pipeline.yaml")
-        MockRunner.return_value.resume.assert_called_once_with("test-run-01", approved=True)
+        MockRunner.return_value.resume.assert_called_once_with(
+            "test-run-01",
+            approved=True,
+            stage_result=None,
+            stage_error=None,
+            cost=None,
+        )
         assert result["status"] == "ok"
 
     def test_resume_approved_false_calls_runner_resume(self):
@@ -169,7 +175,13 @@ class TestResumeAction:
                 "approved": False,
             })
 
-        MockRunner.return_value.resume.assert_called_once_with("test-run-01", approved=False)
+        MockRunner.return_value.resume.assert_called_once_with(
+            "test-run-01",
+            approved=False,
+            stage_result=None,
+            stage_error=None,
+            cost=None,
+        )
         assert result["status"] == "cancelled"
 
     def test_resume_approved_omitted_passes_none(self):
@@ -185,7 +197,13 @@ class TestResumeAction:
                 "pipeline_id": "test-run-01",
             })
 
-        MockRunner.return_value.resume.assert_called_once_with("test-run-01", approved=None)
+        MockRunner.return_value.resume.assert_called_once_with(
+            "test-run-01",
+            approved=None,
+            stage_result=None,
+            stage_error=None,
+            cost=None,
+        )
 
     def test_resume_returns_model_dump_exclude_none(self):
         """resume returns model_dump(exclude_none=True) result."""
@@ -204,6 +222,30 @@ class TestResumeAction:
 
         mock_envelope.model_dump.assert_called_once_with(exclude_none=True)
         assert result == expected
+
+    def test_resume_stage_payload_passthrough(self):
+        """resume forwards stage_result, stage_error, and cost to PipelineRunner."""
+        mock_envelope = MagicMock()
+        mock_envelope.model_dump.return_value = _make_ok_envelope_dict()
+
+        with patch("clawpipe.plugin.gateway.PipelineRunner") as MockRunner:
+            MockRunner.return_value.resume.return_value = mock_envelope
+            handle_tool_call({
+                "action": "resume",
+                "config_path": "/tmp/pipeline.yaml",
+                "pipeline_id": "test-run-01",
+                "stage_result": "draft output",
+                "stage_error": "should be ignored by caller logic",
+                "cost": 1.25,
+            })
+
+        MockRunner.return_value.resume.assert_called_once_with(
+            "test-run-01",
+            approved=None,
+            stage_result="draft output",
+            stage_error="should be ignored by caller logic",
+            cost=1.25,
+        )
 
 
 # ---------------------------------------------------------------------------

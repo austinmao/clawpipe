@@ -1,0 +1,46 @@
+interview_template: e2e-gateway
+pipeline:
+  name: "e2e-${target_name}"
+  description: "E2E gateway test pipeline"
+variables:
+  target_name: ""
+cognition:
+  profile: standard
+  reasoning_effort: low
+phases:
+  discovery:
+    stages:
+      - name: research
+        type: agent_dispatch
+        agent_id: test/researcher
+        command: "Research the target and produce findings"
+      - name: analyze
+        type: agent_dispatch
+        agent_id: test/analyzer
+        command: "Analyze the research findings"
+        depends_on: []
+  creation:
+    stages:
+      - name: draft
+        type: agent_dispatch
+        agent_id: test/writer
+        command: "Draft content based on research and analysis"
+        depends_on: [research, analyze]
+      - name: build
+        type: agent_dispatch
+        agent_id: test/builder
+        command: "Build the deliverable from the draft"
+        depends_on: [draft]
+  quality:
+    stages:
+      - name: review
+        type: agent_dispatch
+        agent_id: test/reviewer
+        command: "Review the built deliverable"
+        depends_on: [build]
+      - name: verify
+        type: agent_dispatch
+        agent_id: test/verifier
+        command: "Final verification"
+        depends_on: [review]
+        prune_when: "intent.skip_verify == true"

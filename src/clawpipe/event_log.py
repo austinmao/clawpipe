@@ -74,6 +74,19 @@ EVENT_TYPES: frozenset[str] = frozenset([
     "principle_extracted",
     "discovery_trigger",
     "exploration_finding",
+    # v0.6.0 — native agent dispatch protocol
+    "agent_dispatch_requested",
+    "agent_dispatch_completed",
+    "agent_dispatch_failed",
+    "agent_fallback_triggered",
+    "quality_gate_rejected",
+    "quality_gate_passed",
+    "replan_requested",
+    "compensation_requested",
+    "compensation_completed",
+    "dispatch_cost_recorded",
+    "heartbeat_received",
+    "thoroughness_auto_resolved",
 ])
 
 

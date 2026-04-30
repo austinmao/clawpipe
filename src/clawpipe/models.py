@@ -151,6 +151,7 @@ class OutputFormat(str, Enum):
     JSON = "json"
     TEXT = "text"
     TSX = "tsx"
+    HTML = "html"
 
 
 class LessonType(str, Enum):
@@ -816,6 +817,8 @@ class StageConfig(BaseModel):
     skill: Optional[str] = None  # skill name for type=skill stages
     rubric_path: Optional[str] = None  # path to rubric YAML for type=rubric stages
     thoroughness_min: Optional[ThoroughnessLevel] = None
+    # v0.10.0 fields — HTML transform pipeline
+    inline_limit: Optional[int] = None  # Override the default inline artifact budget
 
     @model_validator(mode="after")
     def validate_skill_constraints(self) -> "StageConfig":

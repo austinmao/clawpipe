@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "clawpipe"
-version = "0.5.0"
+version = "0.6.0"
 description = "Config-driven pipeline orchestration engine for OpenClaw"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -44,6 +44,12 @@ ignore = ["E501"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-v"
+asyncio_mode = "auto"
+markers = [
+    "e2e_gateway: E2E tests that require a running OpenClaw gateway on localhost:18789",
+    "fidelity: Fidelity analysis tests using Sonnet for brand + visual evaluation",
+    "slow: Tests that take >30 seconds (wave-batched pipeline runs)",
+]
 
 [tool.coverage.run]
 source = ["clawpipe"]

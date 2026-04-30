@@ -2198,13 +2198,19 @@ def test_runner_skill_stage_includes_skill_name_in_task(tmp_path):
         name="imp-typeset", exit_code=0,
         stdout='{"status": "ok"}', stderr="", duration_s=1.0,
     )
-    with patch("clawpipe.runner.execute_stage", return_value=fake_result) as mock_exec:
+    with patch(
+        "clawpipe.runner._resolve_skill_md_path",
+        return_value="/tmp/skills/typeset/SKILL.md",
+    ), patch("clawpipe.runner.execute_stage", return_value=fake_result) as mock_exec:
         envelope = runner.run(pipeline_id="skill-003", args={})
 
     assert envelope.status == "ok"
     call_kwargs = mock_exec.call_args
     command = call_kwargs.kwargs.get("command") or call_kwargs[1].get("command") or call_kwargs[0][1]
-    assert "'typeset'" in command
+    assert "/typeset" in command
+    assert "Open and follow this exact SKILL.md directly: /tmp/skills/typeset/SKILL.md." in command
+    assert "Do not search for it with shell commands." in command
+    assert "Execute the" not in command
 
 
 def test_runner_skill_stage_prefers_agent_id_over_default(tmp_path):
@@ -2284,3 +2290,327 @@ def test_runner_skill_stage_failed_marks_stage_failed(tmp_path):
         envelope = runner.run(pipeline_id="skill-005", args={})
 
     assert envelope.status == "failed"
+
+
+def test_runner_skill_stage_command_override(tmp_path):
+    """SKILL stage with command field uses that command instead of generated one."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "skill-cmd-override", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "custom-skill",
+                "type": "skill",
+                "skill": "brand-extract",
+                "agent": "brand-designer",
+                "command": "echo hello-from-override",
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "skill-cmd.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    from clawpipe.stage import StageResult
+
+    fake_result = StageResult(
+        name="custom-skill", exit_code=0,
+        stdout='{"status": "ok"}', stderr="", duration_s=0.5,
+    )
+    with patch("clawpipe.runner.execute_stage", return_value=fake_result) as mock_exec:
+        envelope = runner.run(pipeline_id="skill-006", args={})
+
+    assert envelope.status == "ok"
+    call_kwargs = mock_exec.call_args
+    command = call_kwargs.kwargs.get("command") or call_kwargs[1].get("command") or call_kwargs[0][1]
+    assert "echo hello-from-override" in command
+    assert "--agent" not in command
+
+
+def test_runner_skill_stage_passes_env_vars(tmp_path):
+    """SKILL stage passes CLAWPIPE_* env vars and stage env to execute_stage."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "skill-env", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "gen-variant",
+                "type": "skill",
+                "skill": "demo-generate-v3",
+                "agent": "frontend-engineer",
+                "env": {"VARIANT_SEED": "2"},
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "skill-env.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    from clawpipe.stage import StageResult
+
+    fake_result = StageResult(
+        name="gen-variant", exit_code=0,
+        stdout='{"status": "ok"}', stderr="", duration_s=1.0,
+    )
+    with patch("clawpipe.runner.execute_stage", return_value=fake_result) as mock_exec:
+        envelope = runner.run(pipeline_id="skill-007", args={})
+
+    assert envelope.status == "ok"
+    call_kwargs = mock_exec.call_args
+    env = call_kwargs.kwargs.get("env") or call_kwargs[1].get("env")
+    assert env["CLAWPIPE_PIPELINE_ID"] == "skill-007"
+    assert env["CLAWPIPE_SKILL"] == "demo-generate-v3"
+    assert env["CLAWPIPE_STAGE_NAME"] == "gen-variant"
+    assert env["VARIANT_SEED"] == "2"
+
+
+def test_runner_skill_stage_custom_timeout(tmp_path):
+    """SKILL stage with explicit timeout passes it to execute_stage and command."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "skill-timeout", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "slow-gen",
+                "type": "skill",
+                "skill": "demo-generate-v3",
+                "agent": "frontend-engineer",
+                "timeout": 120,
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "skill-timeout.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    from clawpipe.stage import StageResult
+
+    fake_result = StageResult(
+        name="slow-gen", exit_code=0,
+        stdout='{"status": "ok"}', stderr="", duration_s=5.0,
+    )
+    with patch("clawpipe.runner.execute_stage", return_value=fake_result) as mock_exec:
+        envelope = runner.run(pipeline_id="skill-008", args={})
+
+    assert envelope.status == "ok"
+    call_kwargs = mock_exec.call_args
+    command = call_kwargs.kwargs.get("command") or call_kwargs[1].get("command") or call_kwargs[0][1]
+    assert "--timeout 120" in command
+    timeout_arg = call_kwargs.kwargs.get("timeout") or call_kwargs[1].get("timeout")
+    assert timeout_arg == 120
+
+
+def test_runner_skill_stage_reads_json_artifact(tmp_path):
+    """SKILL stage reads output artifact JSON and includes it in stage output."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "skill-artifact", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "assess",
+                "type": "skill",
+                "skill": "creative-director-pipeline",
+                "agent": "creative-director",
+                "output_contract": "${artifacts}/assess.json",
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "skill-artifact.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    # Pre-create the artifact file so the runner can read it
+    artifacts_dir = tmp_path / "runs" / "skill-009" / "artifacts"
+    artifacts_dir.mkdir(parents=True)
+    import json as _json
+    artifact_data = {"avg_score": 0.72, "tier": "low"}
+    (artifacts_dir / "assess.json").write_text(_json.dumps(artifact_data))
+
+    from clawpipe.stage import StageResult
+
+    fake_result = StageResult(
+        name="assess", exit_code=0,
+        stdout='{"status": "ok"}', stderr="", duration_s=1.5,
+    )
+    with patch("clawpipe.runner.execute_stage", return_value=fake_result):
+        envelope = runner.run(pipeline_id="skill-009", args={})
+
+    # Completes without error; the artifact read path was exercised
+    assert envelope.status == "ok"
+
+
+def test_runner_skill_stage_handles_malformed_artifact(tmp_path):
+    """SKILL stage handles malformed JSON artifact without crashing."""
+    import yaml
+
+    config = {
+        "pipeline": {"name": "skill-bad-artifact", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "assess",
+                "type": "skill",
+                "skill": "creative-director-pipeline",
+                "agent": "creative-director",
+                "output_contract": "${artifacts}/assess.json",
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "skill-bad-artifact.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    # Pre-create a malformed artifact
+    artifacts_dir = tmp_path / "runs" / "skill-010" / "artifacts"
+    artifacts_dir.mkdir(parents=True)
+    (artifacts_dir / "assess.json").write_text("{invalid json broken")
+
+    from clawpipe.stage import StageResult
+
+    fake_result = StageResult(
+        name="assess", exit_code=0,
+        stdout='{"status": "ok"}', stderr="", duration_s=1.0,
+    )
+    with patch("clawpipe.runner.execute_stage", return_value=fake_result):
+        envelope = runner.run(pipeline_id="skill-010", args={})
+
+    # Should still complete (artifact parse error is non-fatal)
+    assert envelope.status == "ok"
+
+
+def test_runner_skill_stage_contract_violation_marks_failed(tmp_path):
+    """SKILL stage with YAML output_contract that fails assertion marks stage failed."""
+    import yaml
+    from clawpipe.contracts import ContractViolation
+
+    contract_path = tmp_path / "contracts" / "assessed-contract.yaml"
+    contract_path.parent.mkdir(parents=True)
+    contract_path.write_text("assertions:\n  - type: file_exists\n")
+
+    config = {
+        "pipeline": {"name": "skill-contract-fail", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "assessed",
+                "type": "skill",
+                "skill": "creative-director-pipeline",
+                "agent": "creative-director",
+                "output_contract": str(contract_path),
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "skill-contract-fail.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    from clawpipe.stage import StageResult
+
+    fake_result = StageResult(
+        name="assessed", exit_code=0,
+        stdout='{"status": "ok"}', stderr="", duration_s=1.0,
+    )
+    with (
+        patch("clawpipe.runner.execute_stage", return_value=fake_result),
+        patch(
+            "clawpipe.runner.run_contract_assertions",
+            side_effect=ContractViolation(
+                "missing required field 'avg_score'",
+                assertion_type="contains",
+                path="assessed-contract.yaml",
+            ),
+        ),
+    ):
+        envelope = runner.run(pipeline_id="skill-011", args={})
+
+    assert envelope.status == "failed"
+
+
+def test_runner_skill_stage_contract_passes(tmp_path):
+    """SKILL stage with YAML output_contract that passes assertion completes ok."""
+    import yaml
+
+    contract_path = tmp_path / "contracts" / "assessed-contract.yaml"
+    contract_path.parent.mkdir(parents=True)
+    contract_path.write_text("assertions:\n  - type: file_exists\n")
+
+    config = {
+        "pipeline": {"name": "skill-contract-ok", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {
+                "name": "assessed",
+                "type": "skill",
+                "skill": "creative-director-pipeline",
+                "agent": "creative-director",
+                "output_contract": str(contract_path),
+            },
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "skill-contract-ok.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+
+    from clawpipe.stage import StageResult
+
+    fake_result = StageResult(
+        name="assessed", exit_code=0,
+        stdout='{"status": "ok"}', stderr="", duration_s=1.0,
+    )
+    with (
+        patch("clawpipe.runner.execute_stage", return_value=fake_result),
+        patch("clawpipe.runner.run_contract_assertions"),
+    ):
+        envelope = runner.run(pipeline_id="skill-012", args={})
+
+    assert envelope.status == "ok"
