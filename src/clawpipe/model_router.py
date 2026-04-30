@@ -11,7 +11,7 @@ Model tier mapping:
 
 from __future__ import annotations
 
-from clawpipe.models import ModelRoute, ReasoningMode
+from clawpipe.models import CognitionConfig, ModelRoute, ReasoningMode
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -27,6 +27,7 @@ _STAGE_TYPE_SCORES: dict[str, float] = {
     "command": 0.2,
     "approval": 0.5,
     "reflection": 0.8,
+    "agent_dispatch": 0.6,
 }
 
 
@@ -141,3 +142,34 @@ def route_stage(
         complexity_score=complexity,
         resolved_model=resolved,
     )
+
+
+# ---------------------------------------------------------------------------
+# resolve_cognition
+# ---------------------------------------------------------------------------
+
+
+def resolve_cognition(
+    stage_cognition: CognitionConfig | None,
+    phase_cognition: CognitionConfig | None,
+    pipeline_default: CognitionConfig | None,
+    cognition_registry: dict[str, dict[str, str]] | None = None,
+) -> dict[str, str] | None:
+    """Determine effective cognition config for a stage.
+
+    Resolution order: stage > phase > pipeline default.
+    If cognition_registry is provided, resolve the profile to concrete
+    model settings. Otherwise preserve profile for runtime fallback.
+
+    Returns:
+        Dict with "model" and optionally "reasoning_effort" keys,
+        or None if no cognition config applies.
+    """
+    effective = stage_cognition or phase_cognition or pipeline_default
+    if effective is None:
+        return None
+
+    if cognition_registry is not None and effective.profile in cognition_registry:
+        return cognition_registry[effective.profile]
+
+    return {"profile": effective.profile, "reasoning_effort": effective.reasoning_effort.value}

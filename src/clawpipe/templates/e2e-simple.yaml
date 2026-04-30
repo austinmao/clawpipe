@@ -1,0 +1,46 @@
+interview_template: e2e-simple
+pipeline:
+  name: "e2e-simple-${target_name}"
+  description: "E2E test pipeline with command stages"
+variables:
+  target_name: ""
+cognition:
+  profile: standard
+  reasoning_effort: low
+phases:
+  discovery:
+    stages:
+      - name: research
+        type: command
+        command: "bash -c 'mkdir -p $CLAWPIPE_ARTIFACTS/research && echo findings > $CLAWPIPE_ARTIFACTS/research/output.txt'"
+        agent_id: test/researcher
+      - name: analyze
+        type: command
+        command: "bash -c 'mkdir -p $CLAWPIPE_ARTIFACTS/analyze && echo analysis > $CLAWPIPE_ARTIFACTS/analyze/output.txt'"
+        agent_id: test/analyzer
+        depends_on: []
+  creation:
+    stages:
+      - name: draft
+        type: command
+        command: "bash -c 'mkdir -p $CLAWPIPE_ARTIFACTS/draft && echo draft > $CLAWPIPE_ARTIFACTS/draft/output.txt'"
+        agent_id: test/writer
+        depends_on: [research, analyze]
+      - name: build
+        type: command
+        command: "bash -c 'mkdir -p $CLAWPIPE_ARTIFACTS/build && echo built > $CLAWPIPE_ARTIFACTS/build/index.html'"
+        agent_id: test/builder
+        depends_on: [draft]
+  quality:
+    stages:
+      - name: review
+        type: command
+        command: "bash -c 'mkdir -p $CLAWPIPE_ARTIFACTS/review && echo passed > $CLAWPIPE_ARTIFACTS/review/output.txt'"
+        agent_id: test/reviewer
+        depends_on: [build]
+      - name: verify
+        type: command
+        command: "bash -c 'mkdir -p $CLAWPIPE_ARTIFACTS/verify && echo verified > $CLAWPIPE_ARTIFACTS/verify/output.txt'"
+        agent_id: test/verifier
+        depends_on: [review]
+        prune_when: "intent.skip_verify == true"

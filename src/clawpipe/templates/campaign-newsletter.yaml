@@ -1,0 +1,221 @@
+interview_template: campaign-newsletter
+pipeline:
+  name: "newsletter-${campaign_slug}"
+  description: "Newsletter campaign: ${topic}"
+variables:
+  topic: ""
+  send_date: ""
+  campaign_slug: ""
+  target_audience: ""
+  one_big_domino: ""
+  credibility_anchors: ""
+  offer: ""
+  emotional_hook: ""
+  brand_voice: ""
+  sections_requested: ""
+  word_limit: "600"
+  design_tokens: ""
+cognition:
+  profile: standard
+  reasoning_effort: medium
+phases:
+  creation:
+    cognition:
+      profile: extended
+      reasoning_effort: high
+    stages:
+      - name: write-copy
+        type: agent_dispatch
+        agent_id: content/copywriter
+        output_format: yaml
+        command: >-
+          You are writing a newsletter email.
+          Produce the complete copy now — do not ask clarifying questions.
+
+          TOPIC: ${topic}
+          SEND DATE: ${send_date}
+          TARGET AUDIENCE: ${target_audience}
+          EMOTIONAL HOOK: ${emotional_hook}
+          ONE BIG DOMINO: ${one_big_domino}
+          CREDIBILITY: ${credibility_anchors}
+          OFFER BRIDGE: ${offer}
+          BRAND VOICE: ${brand_voice}
+
+          DELIVERABLE — output as YAML with these exact keys:
+            subject: (subject line, under 60 chars)
+            preview_text: (preview text, under 90 chars)
+            body: (full email body in markdown — ${sections_requested})
+            cta: (CTA button text)
+            signoff: (sign-off name)
+
+          CONSTRAINTS:
+          - Under ${word_limit} words total
+          - No prohibited language: sacred container, held space, divine, quantum, alignment, activation, exciting news, don't miss out
+          - Tone: warm, grounded, science-forward — never pushy
+          - Sign off as Austin
+
+          Write the YAML output now. Do not ask questions.
+        output_contract:
+          required_keys: [subject, preview_text, body, cta]
+      - name: extract-brand
+        type: agent_dispatch
+        agent_id: creative/brand-designer
+        output_format: yaml
+        command: >-
+          Extract the brand design tokens for email rendering.
+          Produce output now — do not ask clarifying questions.
+
+          KNOWN TOKENS: ${design_tokens}
+
+          Read the tenant's brand standards from your workspace. If KNOWN TOKENS
+          above is not empty, use those as overrides. If KNOWN TOKENS is empty,
+          discover tokens from brand files in your workspace (logos, colors,
+          typography, voice).
+
+          DELIVERABLE — output as YAML with these exact keys:
+
+          colors:
+            header_bg: "(dark header background hex)"
+            cta_bg: "(primary CTA button hex)"
+            body_bg: "(page background hex)"
+            text_primary: "(heading color hex)"
+            text_secondary: "(body text color hex)"
+          typography:
+            heading_font: "(heading font stack)"
+            body_font: "(body font stack)"
+          logo:
+            header_url: "(full URL to light-on-dark logo for header)"
+            footer_url: "(full URL to light logo for dark footer)"
+            header_width: "(logo width in px, e.g. 200)"
+            header_height: "(logo height in px, e.g. 68)"
+            alt_text: "(organization name)"
+          layout:
+            container_max_width: "600"
+            cta_border_radius: "(e.g. 9999px for pill, 4px for rounded)"
+
+          Output ONLY the YAML. Nothing else. No preamble, no explanation.
+        depends_on: []
+  production:
+    cognition:
+      profile: standard
+      reasoning_effort: medium
+    stages:
+      - name: build-email-html
+        type: agent_dispatch
+        agent_id: engineering/email-engineer
+        output_format: yaml
+        max_retries: 2
+        backoff: exponential
+        command: >-
+          Build a complete HTML newsletter email.
+          Produce output now — do not ask clarifying questions.
+
+          INPUT — read these from prior stages:
+          - Newsletter copy: $CLAWPIPE_ARTIFACTS/write-copy/output.yaml
+          - Brand tokens: $CLAWPIPE_ARTIFACTS/extract-brand/output.yaml
+
+          Use the brand tokens from extract-brand to style the email:
+          - header_bg, cta_bg, body_bg, text colors from colors
+          - heading_font, body_font from typography
+          - Logo URLs from logo.header_url and logo.footer_url
+          - CTA border radius from layout.cta_border_radius
+
+          DELIVERABLE — output as YAML with these exact keys:
+            subject: (from write-copy output)
+            preview_text: (from write-copy output)
+            html: |
+              (COMPLETE email HTML — full <!DOCTYPE html> to </html>,
+              inline CSS, 600px max-width, dark header with logo,
+              body sections from newsletter copy, CTA button,
+              dark footer with logo + unsubscribe link.
+              Include {{firstName}} personalization variable in greeting.)
+            plain_text: |
+              (plain text version of the email for spam filter compliance)
+
+          STRUCTURE:
+          1. Dark header bar with centered logo image (from brand tokens)
+          2. Body sections with heading font for h1/h2, body font for paragraphs
+          3. CTA button centered, using cta_bg color and border-radius from tokens
+          4. Divider
+          5. Signoff section
+          6. Dark footer with small logo, copyright, org link, unsubscribe
+
+          Do NOT write files to disk. Do NOT use tool calls.
+          Output the COMPLETE HTML inline in the YAML. This is critical.
+
+          Write the YAML output now. Do not ask questions.
+        depends_on: [write-copy, extract-brand]
+        output_contract:
+          required_keys: [subject, preview_text, html, plain_text]
+  quality:
+    cognition:
+      profile: standard
+      reasoning_effort: medium
+    stages:
+      - name: brand-gate
+        type: agent_dispatch
+        agent_id: content/copywriter
+        output_format: yaml
+        command: >-
+          Run a brand gate review on this newsletter.
+          Produce the review now — do not ask clarifying questions.
+
+          INPUT — read from prior stages:
+          - Email copy: $CLAWPIPE_ARTIFACTS/write-copy/output.yaml
+          - Email template: $CLAWPIPE_ARTIFACTS/build-email-html/output.yaml
+
+          CHECK THESE:
+          1. Brand voice compliance — warm, grounded, science-forward (not woo-woo, not clinical)
+          2. Prohibited language scan — flag any: sacred container, held space, divine, quantum, alignment, activation, exciting news, don't miss out
+          3. Copy editing (Eight Sweeps) — clarity, grammar, rhythm, transitions, redundancy, specificity, emotional resonance, CTA strength
+          4. Humanizer pass — does it sound like a human wrote it, not AI?
+
+          DELIVERABLE — output as YAML with these exact keys:
+            passed: (true or false)
+            violations: (list of specific violations found, empty if none)
+            suggestions: (list of improvement suggestions)
+            score: (0-100 brand compliance score)
+
+          Write the YAML output now. Do not ask questions.
+        depends_on: [build-email-html]
+      - name: approval
+        type: approval
+        depends_on: [brand-gate]
+        preview_template: "Newsletter '${topic}' ready for review"
+  publish:
+    cognition:
+      profile: simple
+      reasoning_effort: low
+    stages:
+      - name: record-create
+        type: agent_dispatch
+        agent_id: engineering/devops-engineer
+        command: >-
+          Create a campaign record. Do not ask clarifying questions.
+
+          Campaign slug: ${campaign_slug}
+          Topic: ${topic}
+          Send date: ${send_date}
+
+          DELIVERABLE — output as YAML:
+            campaign_id: (generated ID)
+            slug: ${campaign_slug}
+            status: draft_created
+            created_at: (ISO timestamp)
+        depends_on: [approval]
+        condition: "$approval.approved"
+      - name: batch-copy
+        type: agent_dispatch
+        agent_id: engineering/devops-engineer
+        command: >-
+          Copy campaign artifacts to staging. Do not ask clarifying questions.
+
+          Source: $CLAWPIPE_ARTIFACTS/
+          Campaign: ${campaign_slug}
+
+          DELIVERABLE — output as YAML:
+            files_copied: (count)
+            staging_path: (path)
+            status: staged
+        depends_on: [approval]
+        condition: "$approval.approved"

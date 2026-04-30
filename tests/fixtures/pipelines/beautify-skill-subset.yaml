@@ -1,0 +1,72 @@
+# Beautify pipeline subset for integration testing.
+# Covers Waves 0-2 (fetch, extract, assess) with skill stages.
+# Uses the same structure as beautify-v2.0.yaml but only 5 stages.
+pipeline:
+  name: beautify-skill-subset
+  version: "2.0.0-test"
+
+thoroughness:
+  default: medium
+  low:
+    max_iterations: 1
+    quality_threshold: 0.5
+    tournament_variants: 0
+    impeccable_passes: [critique, polish, audit]
+  medium:
+    max_iterations: 2
+    quality_threshold: 0.65
+    tournament_variants: 0
+    impeccable_passes: [critique, polish, typeset, adapt, normalize, distill]
+  high:
+    max_iterations: 3
+    quality_threshold: 0.75
+    tournament_variants: 2
+    impeccable_passes: [critique, polish, typeset, colorize, arrange, bolder, adapt, normalize, optimize, frontend-design]
+  max:
+    max_iterations: 3
+    quality_threshold: 0.85
+    tournament_variants: 3
+    impeccable_passes: all
+
+paths:
+  base: "${tmp_dir}/runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"
+  logs: "${base}/logs"
+
+stages:
+  # Wave 0: Fetch
+  - name: web-fetch
+    type: command
+    command: "echo '<html><body>test</body></html>'"
+    output_contract: "${artifacts}/raw.html"
+    timeout: 10
+
+  # Wave 1: Extract (parallel)
+  - name: brand-extract
+    type: skill
+    skill: brand-extract
+    agent: brand-designer
+    depends_on: [web-fetch]
+    output_contract: "${artifacts}/brand-extract.json"
+
+  - name: image-extract
+    type: skill
+    skill: image-extract
+    agent: creative-director
+    depends_on: [web-fetch]
+    output_contract: "${artifacts}/image-extract.json"
+
+  # Wave 2: Assess + Classify (parallel)
+  - name: image-classify
+    type: skill
+    skill: image-classify
+    agent: creative-director
+    depends_on: [image-extract]
+    output_contract: "${artifacts}/image-classify.json"
+
+  - name: assess
+    type: skill
+    skill: creative-director-pipeline
+    agent: creative-director
+    depends_on: [brand-extract, web-fetch]
+    output_contract: "${artifacts}/assess.json"

@@ -1,0 +1,115 @@
+interview_template: website-single-page
+pipeline:
+  name: "website-${target_url}"
+  description: "Single-page website build pipeline"
+variables:
+  target_url: ""
+  brand_name: ""
+  primary_color: ""
+cognition:
+  profile: standard
+  reasoning_effort: medium
+phases:
+  discovery:
+    cognition:
+      profile: standard
+      reasoning_effort: medium
+    stages:
+      - name: brand-extract
+        command: "python3 -m clawpipe run brand-extract --url ${target_url}"
+        type: command
+        agent_id: creative/brand-designer
+        output_contract:
+          required_keys: [colors, typography, tone]
+      - name: competitor-scan
+        command: "python3 -m clawpipe run competitor-scan --url ${target_url}"
+        type: command
+        agent_id: strategy/seo-geo-strategist
+        depends_on: []
+      - name: content-audit
+        command: "python3 -m clawpipe run content-audit --url ${target_url}"
+        type: command
+        agent_id: quality/qa-engineer
+        depends_on: []
+  strategy:
+    cognition:
+      profile: extended
+      reasoning_effort: high
+    stages:
+      - name: site-architecture
+        command: "python3 -m clawpipe run site-arch --brand ${brand_name}"
+        type: command
+        agent_id: strategy/seo-geo-strategist
+        depends_on: [brand-extract, competitor-scan, content-audit]
+      - name: design-brief
+        command: "python3 -m clawpipe run design-brief"
+        type: command
+        agent_id: creative/brand-designer
+        depends_on: [brand-extract]
+      - name: copy-brief
+        command: "python3 -m clawpipe run copy-brief"
+        type: command
+        agent_id: content/copywriter
+        depends_on: [site-architecture]
+  creation:
+    cognition:
+      profile: standard
+    stages:
+      - name: wireframe
+        command: "python3 -m clawpipe run wireframe"
+        type: command
+        agent_id: creative/brand-designer
+        depends_on: [design-brief]
+      - name: copy-draft
+        command: "python3 -m clawpipe run copy-draft"
+        type: command
+        agent_id: content/copywriter
+        depends_on: [copy-brief]
+      - name: html-build
+        command: "python3 -m clawpipe run html-build"
+        type: command
+        agent_id: engineering/frontend-engineer
+        depends_on: [wireframe, copy-draft]
+      - name: seo-optimize
+        command: "python3 -m clawpipe run seo --url ${target_url}"
+        type: command
+        agent_id: strategy/seo-geo-strategist
+        depends_on: [html-build]
+        prune_when: "intent.seo == false"
+  quality:
+    cognition:
+      profile: standard
+      reasoning_effort: medium
+    stages:
+      - name: design-review
+        command: "python3 -m clawpipe run design-review"
+        type: command
+        agent_id: quality/qa-engineer
+        depends_on: [html-build]
+      - name: copy-review
+        command: "python3 -m clawpipe run copy-review"
+        type: command
+        agent_id: quality/qa-engineer
+        depends_on: [copy-draft]
+      - name: brand-compliance
+        command: "python3 -m clawpipe run brand-check"
+        type: command
+        agent_id: quality/qa-engineer
+        depends_on: [design-review, copy-review]
+  launch:
+    cognition:
+      profile: simple
+      reasoning_effort: low
+    stages:
+      - name: deploy-preview
+        command: "python3 -m clawpipe run deploy-preview"
+        type: command
+        agent_id: engineering/devops-engineer
+        depends_on: [brand-compliance]
+        prune_when: "intent.deploy == false"
+      - name: final-qa
+        command: "python3 -m clawpipe run final-qa --url ${target_url}"
+        type: command
+        agent_id: quality/qa-engineer
+        depends_on: [deploy-preview]
+        prune_when: "intent.deploy == false"

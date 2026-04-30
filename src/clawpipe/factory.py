@@ -7,18 +7,39 @@ decomposition, and config generation.
 v0.5.0 additions:
 - validate_stage_paths(): check that script paths referenced in stage commands exist
 - refine_with_llm(): optional LLM-driven config refinement via CLAWPIPE_PLANNER_CMD
+
+v0.7.0 additions (US1 MVP):
+- IntentData, resolve_intent(), _templates_dir(), select_template()
+- evaluate_context(), hydrate_template(), write_yaml(), compile()
 """
 
 from __future__ import annotations
 
+import importlib.resources
 import json
 import os
 import re
+import string
 import subprocess
+import uuid
+import warnings
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from clawpipe.models import PipelineTemplate, ReasoningMode, TemplateStatus
+import yaml
+
+from clawpipe.models import (
+    CognitionConfig,
+    PipelineBlock,
+    PipelineConfig,
+    PipelineTemplate,
+    ReasoningEffort,
+    ReasoningMode,
+    StageConfig,
+    StageType,
+    TemplateStatus,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -78,9 +99,11 @@ def parse_intent(intent: str) -> dict[str, Any]:
         count = int(count_match.group(1))
 
     # Target extraction — text after "for" or "about" or "targeting"
+    # Stop at a period followed by whitespace (sentence boundary) or end of string.
+    # Dots within the target (e.g. domain names like "example.com") are preserved.
     target = ""
     target_match = re.search(
-        r"\b(?:for|about|targeting|aimed at)\s+(.+?)(?:\.|$)", intent, re.IGNORECASE
+        r"\b(?:for|about|targeting|aimed at)\s+(.+?)(?:\.\s|$)", intent, re.IGNORECASE
     )
     if target_match:
         target = target_match.group(1).strip()
@@ -520,3 +543,674 @@ def handle_modification(
         status=TemplateStatus.DRAFT,
         modifications=new_modifications,
     )
+
+
+# ---------------------------------------------------------------------------
+# v0.7.0 — ClawPipe Factory MVP (US1)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class IntentData:
+    """Normalised intent extracted from any input form."""
+
+    type: str
+    target: str | None
+    constraints: dict[str, Any]
+    interview_answers: dict[str, Any]
+    source_mode: str  # "interview" | "eval_artifacts" | "nl_string" | "dict"
+
+
+def resolve_intent(intent: str | Path | dict) -> IntentData:
+    """Detect the input form and return a normalised IntentData.
+
+    Supported forms:
+    - ``dict``   — raw mapping with at least a ``type`` key
+    - ``Path`` pointing to a YAML file — ClawInterview output
+    - ``Path`` pointing to a directory — scan *.yaml eval artifacts
+    - ``str``    — natural-language string, parsed via :func:`parse_intent`
+    """
+    if isinstance(intent, dict):
+        return IntentData(
+            type=intent.get("type", "campaign"),
+            target=intent.get("target_url") or intent.get("target"),
+            constraints=dict(intent.get("constraints", {})),
+            interview_answers=dict(intent.get("answers", {})),
+            source_mode="dict",
+        )
+
+    if isinstance(intent, Path):
+        if intent.is_file():
+            with intent.open() as fh:
+                data = yaml.safe_load(fh) or {}
+            answers = dict(data.get("answers", {}))
+            # Preserve interview_template at top level so select_template can find it
+            if "interview_template" in data:
+                answers["interview_template"] = data["interview_template"]
+            return IntentData(
+                type=data.get("type", "campaign"),
+                target=data.get("target_url") or data.get("target"),
+                constraints=answers,
+                interview_answers=answers,
+                source_mode="interview",
+            )
+
+        if intent.is_dir():
+            merged: dict[str, Any] = {}
+            for yaml_file in sorted(intent.glob("*.yaml")):
+                with yaml_file.open() as fh:
+                    chunk = yaml.safe_load(fh) or {}
+                merged.update(chunk)
+            # In eval_artifacts mode the top-level keys ARE the answers;
+            # there is no nested "answers" sub-key like in interview YAML files.
+            # Spread the entire merged dict as interview_answers so that variables
+            # such as brand_name, primary_color, etc. are available for substitution.
+            answers = {k: v for k, v in merged.items() if k not in ("type", "answers")}
+            constraints = dict(merged.get("answers", {}))
+            return IntentData(
+                type=merged.get("type", "campaign"),
+                target=merged.get("target_url") or merged.get("target"),
+                constraints=constraints,
+                interview_answers=answers,
+                source_mode="eval_artifacts",
+            )
+
+        raise FileNotFoundError(f"Intent path does not exist: {intent}")
+
+    # Treat as natural-language string
+    if isinstance(intent, str):
+        parsed = parse_intent(intent)
+        return IntentData(
+            type=parsed.get("domain", "campaign"),
+            target=parsed.get("target") or None,
+            constraints={},
+            interview_answers={},
+            source_mode="nl_string",
+        )
+
+    raise TypeError(f"Unsupported intent type: {type(intent)}")
+
+
+def _templates_dir() -> Path:
+    """Return the path to the bundled templates directory."""
+    try:
+        pkg = importlib.resources.files("clawpipe") / "templates"
+        # importlib.resources returns a Traversable; convert to Path if possible
+        templates_path = Path(str(pkg))
+        if templates_path.is_dir():
+            return templates_path
+    except (TypeError, AttributeError):
+        pass
+    return Path(__file__).parent / "templates"
+
+
+def select_template(
+    intent_data: IntentData,
+    template: str | Path | None = None,
+) -> Path:
+    """Resolve a template YAML path from an explicit name, interview answers, or type.
+
+    Resolution order:
+    1. Explicit ``template`` argument (filename or full path)
+    2. ``interview_template`` key in ``intent_data.interview_answers``
+    3. ``{type}-single-page.yaml`` derived from ``intent_data.type``
+
+    Raises:
+        FileNotFoundError: If no matching template file is found.
+    """
+    tdir = _templates_dir()
+
+    if template is not None:
+        candidate = Path(template)
+        if candidate.is_absolute() and candidate.exists():
+            return candidate
+        # Treat as filename relative to templates dir
+        resolved = tdir / (str(template) if not str(template).endswith(".yaml") else str(template))
+        if not str(resolved).endswith(".yaml"):
+            resolved = Path(str(resolved) + ".yaml")
+        if resolved.exists():
+            return resolved
+        raise FileNotFoundError(f"Template not found: {resolved}")
+
+    # Check interview_answers for an explicit template name
+    tmpl_name: str | None = intent_data.interview_answers.get("interview_template")
+    if tmpl_name:
+        candidate = tdir / f"{tmpl_name}.yaml"
+        if candidate.exists():
+            return candidate
+
+    # Fall back to type-based naming
+    fallback = tdir / f"{intent_data.type}-single-page.yaml"
+    if fallback.exists():
+        return fallback
+
+    raise FileNotFoundError(
+        f"No template found for type '{intent_data.type}' in {tdir}"
+    )
+
+
+def evaluate_context(
+    intent_data: IntentData,
+    pipeline_id: str,
+    extra_vars: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the substitution context dict for template hydration.
+
+    Merges intent fields, pipeline_id, interview answers, and any
+    caller-supplied extra_vars (highest priority).
+    """
+    ctx: dict[str, Any] = {
+        "pipeline_id": pipeline_id,
+        "type": intent_data.type,
+        "target_url": intent_data.target or "",
+        "target": intent_data.target or "",
+    }
+    # Spread interview_answers into context (brand_name, primary_color, etc.)
+    ctx.update(intent_data.interview_answers)
+    # Spread constraints
+    ctx.update(intent_data.constraints)
+    # Caller overrides win
+    if extra_vars:
+        ctx.update(extra_vars)
+    return ctx
+
+
+def _apply_substitutions(value: str, context: dict[str, Any]) -> str:
+    """Apply ${variable} substitutions using string.Template safe_substitute."""
+    # string.Template uses $var or ${var} syntax
+    tmpl = string.Template(value)
+    # Convert all context values to strings for substitution
+    str_ctx = {k: str(v) for k, v in context.items()}
+    return tmpl.safe_substitute(str_ctx)
+
+
+def hydrate_template(
+    template_path: Path,
+    context: dict[str, Any],
+) -> tuple[PipelineConfig, dict[str, dict[str, Any]], dict[str, str]]:
+    """Load a phase-structured template YAML and produce a flat PipelineConfig.
+
+    - Flattens phases into a flat list of StageConfig objects.
+    - Applies ${variable} substitutions in command fields.
+    - Propagates per-phase cognition onto stages that lack their own.
+    - Inline output_contract dicts (not accepted by StageConfig) are extracted
+      and returned as the second element of the tuple so write_yaml() can
+      serialise them to separate contract files.
+    - prune_when expressions are extracted and returned as the third element
+      so prune_stages() can evaluate them against intent constraints.
+
+    Returns:
+        Tuple of (PipelineConfig, inline_contracts, prune_conditions) where:
+        - inline_contracts maps stage_name -> output_contract dict
+        - prune_conditions maps stage_name -> prune_when expression string
+    """
+    with template_path.open() as fh:
+        raw = yaml.safe_load(fh) or {}
+
+    # --- pipeline block ---
+    pipeline_raw = raw.get("pipeline", {})
+    pipeline_name = _apply_substitutions(
+        pipeline_raw.get("name", f"pipeline-{context.get('pipeline_id', '')}"),
+        context,
+    )
+    pipeline_block = PipelineBlock(
+        name=pipeline_name,
+        version=pipeline_raw.get("version", "0.1.0"),
+        description=pipeline_raw.get("description", ""),
+    )
+
+    # --- variables block (from template, not yet overridden) ---
+    template_vars: dict[str, str] = {
+        k: str(v) for k, v in raw.get("variables", {}).items()
+    }
+
+    # --- top-level cognition default ---
+    top_cognition_raw = raw.get("cognition", {})
+
+    # --- flatten phases → stages ---
+    stages: list[StageConfig] = []
+    # Inline output_contract dicts keyed by stage name; StageConfig only accepts str paths
+    inline_contracts: dict[str, dict[str, Any]] = {}
+    # prune_when expressions keyed by stage name; preserved for prune_stages()
+    prune_conditions: dict[str, str] = {}
+    phases_raw: dict[str, Any] = raw.get("phases", {})
+
+    for _phase_name, phase_data in phases_raw.items():
+        phase_cognition_raw = phase_data.get("cognition", top_cognition_raw)
+
+        for stage_raw in phase_data.get("stages", []):
+            stage_dict = dict(stage_raw)
+
+            # Apply variable substitution to command
+            if "command" in stage_dict and stage_dict["command"]:
+                stage_dict["command"] = _apply_substitutions(
+                    stage_dict["command"], context
+                )
+
+            # Normalise type field
+            stage_type_val = stage_dict.pop("type", "command")
+            try:
+                stage_type = StageType(stage_type_val)
+            except ValueError:
+                stage_type = StageType.COMMAND
+
+            # Attach phase cognition if stage doesn't have its own
+            if "cognition" not in stage_dict and phase_cognition_raw:
+                effort_val = phase_cognition_raw.get("reasoning_effort", "medium")
+                try:
+                    effort = ReasoningEffort(effort_val)
+                except ValueError:
+                    effort = ReasoningEffort.MEDIUM
+                stage_dict["cognition"] = CognitionConfig(
+                    profile=phase_cognition_raw.get("profile", "standard"),
+                    reasoning_effort=effort,
+                )
+
+            # Extract prune_when before removing it from stage_dict
+            prune_expr = stage_dict.pop("prune_when", None)
+            if prune_expr:
+                stage_name = stage_dict.get("name", "")
+                prune_conditions[stage_name] = prune_expr
+
+            # Extract inline output_contract dict before constructing StageConfig
+            # (StageConfig.output_contract only accepts Optional[str])
+            oc = stage_dict.get("output_contract")
+            if isinstance(oc, dict):
+                stage_name = stage_dict.get("name", "")
+                inline_contracts[stage_name] = oc
+                # Remove from stage_dict so Pydantic doesn't reject it
+                del stage_dict["output_contract"]
+
+            stages.append(
+                StageConfig(
+                    type=stage_type,
+                    **stage_dict,
+                )
+            )
+
+    paths: dict[str, str] = {
+        "base": "${output_dir}/runs/${pipeline_id}",
+        "artifacts": "${base}/artifacts",
+    }
+
+    config = PipelineConfig(
+        pipeline=pipeline_block,
+        stages=stages,
+        paths=paths,
+        defaults={"timeout": 300, "max_retries": 0, "backoff": "none"},
+        variables=template_vars,
+    )
+    return config, inline_contracts, prune_conditions
+
+
+# ---------------------------------------------------------------------------
+# US5: Stage pruning from intent constraints
+# ---------------------------------------------------------------------------
+
+# Pattern: "intent.<key> == <value>" where value is true, false, or a quoted string
+_PRUNE_EXPR_PATTERN = re.compile(
+    r"^\s*intent\.(\w+)\s*==\s*(true|false|\"[^\"]*\"|'[^']*')\s*$",
+    re.IGNORECASE,
+)
+
+
+def _evaluate_prune_expr(expression: str, constraints: dict[str, Any]) -> bool:
+    """Evaluate a prune_when expression against the given constraints.
+
+    Supported format: ``intent.<key> == <value>``
+    where ``<value>`` is ``true``, ``false``, or a quoted string.
+
+    Uses only string parsing — no eval()/exec().
+
+    Returns:
+        True if the stage should be pruned (condition matches), False otherwise.
+    """
+    match = _PRUNE_EXPR_PATTERN.match(expression)
+    if not match:
+        # Unrecognised expression: log a warning and do not prune
+        warnings.warn(
+            f"Unrecognised prune_when expression (stage kept): {expression!r}",
+            UserWarning,
+            stacklevel=3,
+        )
+        return False
+
+    key = match.group(1)
+    raw_value = match.group(2).lower()
+
+    # Parse the expected value from the expression
+    if raw_value == "true":
+        expected: Any = True
+    elif raw_value == "false":
+        expected = False
+    else:
+        # Strip surrounding quotes for string values
+        expected = raw_value.strip("\"'")
+
+    # Look up the actual constraint value; if not present, do not prune
+    if key not in constraints:
+        return False
+
+    actual = constraints[key]
+
+    # Normalise: if expected is bool, coerce actual to bool for comparison
+    if isinstance(expected, bool):
+        if isinstance(actual, bool):
+            return actual == expected
+        if isinstance(actual, str):
+            return actual.lower() == str(expected).lower()
+        return False
+
+    return str(actual).lower() == str(expected).lower()
+
+
+def prune_stages(
+    config: PipelineConfig,
+    constraints: dict[str, Any],
+    prune_conditions: dict[str, str],
+) -> PipelineConfig:
+    """Remove stages whose prune_when condition matches the constraints.
+
+    prune_when expressions use the format: ``intent.<key> == <value>``
+    where ``<value>`` is ``true``, ``false``, or a quoted string.
+    Evaluation uses simple string parsing — NO eval()/exec().
+
+    After removing pruned stages, any ``depends_on`` references that point
+    to a pruned stage are also removed (a warning is logged for each cleanup).
+
+    Args:
+        config:           The pipeline configuration whose stages will be filtered.
+        constraints:      The intent constraints dict (from IntentData.constraints).
+        prune_conditions: Mapping of stage_name -> prune_when expression string,
+                          as returned by hydrate_template().
+
+    Returns:
+        A new PipelineConfig with pruned stages and cleaned depends_on lists.
+    """
+    if not prune_conditions:
+        return config
+
+    # Determine which stages should be pruned
+    pruned_names: set[str] = set()
+    for stage in config.stages:
+        expr = prune_conditions.get(stage.name)
+        if expr and _evaluate_prune_expr(expr, constraints):
+            pruned_names.add(stage.name)
+
+    if not pruned_names:
+        return config
+
+    # Build the filtered stage list with dangling depends_on references cleaned
+    new_stages: list[StageConfig] = []
+    for stage in config.stages:
+        if stage.name in pruned_names:
+            continue
+
+        # Remove any depends_on references to pruned stages
+        cleaned_deps: list[str] = []
+        for dep in stage.depends_on or []:
+            if dep in pruned_names:
+                warnings.warn(
+                    f"Stage '{stage.name}': removed dangling depends_on reference "
+                    f"to pruned stage '{dep}'.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            else:
+                cleaned_deps.append(dep)
+
+        if cleaned_deps != list(stage.depends_on or []):
+            stage = stage.model_copy(update={"depends_on": cleaned_deps})
+
+        new_stages.append(stage)
+
+    return config.model_copy(update={"stages": new_stages})
+
+
+def write_yaml(
+    config: PipelineConfig,
+    output_dir: Path,
+    inline_contracts: dict[str, dict[str, Any]] | None = None,
+    model_overrides: dict[str, str] | None = None,
+) -> Path:
+    """Serialise a PipelineConfig to pipeline.yaml in output_dir.
+
+    Stages whose names appear in ``inline_contracts`` have their contracts
+    written to separate ``contracts/{stage_name}-contract.yaml`` files and
+    the stage's output_contract field is set to that relative path.
+
+    Stages whose names appear in ``model_overrides`` have a ``model`` field
+    injected into their serialised dict, preserving the cognition-resolved
+    model identifier in the output YAML.
+
+    Args:
+        config:           The pipeline configuration to serialise.
+        output_dir:       Directory to write pipeline.yaml (and contracts/).
+        inline_contracts: Optional mapping of stage_name → contract dict.
+        model_overrides:  Optional mapping of stage_name → resolved model string.
+
+    Returns:
+        Path to the written pipeline.yaml file.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    contracts_dir = output_dir / "contracts"
+    _inline = inline_contracts or {}
+    _overrides = model_overrides or {}
+
+    # Build a serialisable list of stage dicts
+    stage_dicts: list[dict[str, Any]] = []
+    for stage in config.stages:
+        # mode='json' ensures all enums and nested models are converted to
+        # JSON-primitive types (str, dict, list) — no Python object YAML tags.
+        sd = stage.model_dump(mode="json", exclude_none=True)
+
+        # Inject cognition-resolved model override if present
+        override_model = _overrides.get(stage.name)
+        if override_model is not None:
+            sd["model"] = override_model
+
+        # Serialise inline output_contract dicts to separate contract files
+        inline_oc = _inline.get(stage.name)
+        if inline_oc is not None:
+            contracts_dir.mkdir(parents=True, exist_ok=True)
+            contract_path = contracts_dir / f"{stage.name}-contract.yaml"
+            with contract_path.open("w") as fh:
+                yaml.dump(inline_oc, fh, default_flow_style=False, sort_keys=False)
+            sd["output_contract"] = str(contract_path.relative_to(output_dir))
+
+        # Drop empty lists to keep output clean
+        for key in ("depends_on", "approval_options", "guardrails", "rag_sources", "publishes", "subscribes"):
+            if key in sd and sd[key] == []:
+                del sd[key]
+
+        stage_dicts.append(sd)
+
+    # Build the top-level dict
+    pipeline_dict = config.pipeline.model_dump(mode="json", exclude_none=True)
+
+    # Resolve ${output_dir} in paths at compile time; leave ${pipeline_id} and
+    # ${base} as runtime placeholders for the runner's _resolve_paths().
+    resolved_paths = {
+        k: v.replace("${output_dir}", str(output_dir))
+        for k, v in config.paths.items()
+    }
+
+    # Ensure defaults are runner-compatible
+    defaults = dict(config.defaults)
+    if not defaults:
+        defaults = {"timeout": 300, "max_retries": 0, "backoff": "none"}
+
+    output_data: dict[str, Any] = {
+        "pipeline": pipeline_dict,
+        "stages": stage_dicts,
+        "paths": resolved_paths,
+        "defaults": defaults,
+    }
+    if config.variables:
+        output_data["variables"] = config.variables
+
+    pipeline_yaml_path = output_dir / "pipeline.yaml"
+    with pipeline_yaml_path.open("w") as fh:
+        yaml.dump(output_data, fh, default_flow_style=False, sort_keys=False)
+
+    return pipeline_yaml_path
+
+
+def _apply_cognition_resolution(
+    config: PipelineConfig,
+    cognition_registry: dict[str, dict[str, str]] | None,
+) -> tuple[PipelineConfig, dict[str, str]]:
+    """Resolve cognition profiles to concrete model settings for each stage.
+
+    For each stage that has a cognition config, calls resolve_cognition() with
+    the provided registry.  If the result contains a "model" key, that model
+    override is recorded in the returned model_overrides dict keyed by stage name.
+
+    When a stage has BOTH cognition and reasoning_mode set, a DeprecationWarning
+    is emitted — cognition takes precedence.
+
+    Args:
+        config:             The pipeline configuration whose stages will be examined.
+        cognition_registry: Optional mapping of profile name → concrete model settings.
+
+    Returns:
+        Tuple of (unchanged PipelineConfig, dict[stage_name, model_string]).
+        The model_overrides dict is empty when cognition_registry is None.
+    """
+    model_overrides: dict[str, str] = {}
+
+    if not cognition_registry:
+        return config, model_overrides
+
+    from clawpipe.model_router import resolve_cognition
+
+    for stage in config.stages:
+        if stage.cognition is not None and stage.reasoning_mode is not None:
+            warnings.warn(
+                f"Stage '{stage.name}' has both 'cognition' and 'reasoning_mode' set. "
+                "'cognition' takes precedence; 'reasoning_mode' is deprecated when "
+                "'cognition' is present.",
+                DeprecationWarning,
+                stacklevel=4,
+            )
+
+        resolved = resolve_cognition(stage.cognition, None, None, cognition_registry)
+        if resolved is not None and "model" in resolved:
+            model_overrides[stage.name] = resolved["model"]
+
+    return config, model_overrides
+
+
+def compute_parallelism(config: PipelineConfig) -> PipelineConfig:
+    """Annotate stages with parallel=True based on DAG execution waves.
+
+    Stages that appear in a wave with more than one member (i.e., they can
+    run concurrently) are marked ``parallel=True``.  All other stages retain
+    ``parallel=False`` (the default).
+
+    Args:
+        config: The pipeline configuration whose stages will be annotated.
+
+    Returns:
+        A new PipelineConfig with updated stage parallel flags.
+    """
+    from clawpipe.dag import compute_execution_waves
+
+    waves = compute_execution_waves(config.stages)
+
+    parallel_names: set[str] = set()
+    for wave in waves:
+        if len(wave.stage_names) > 1:
+            parallel_names.update(wave.stage_names)
+
+    new_stages = []
+    for stage in config.stages:
+        if stage.name in parallel_names:
+            new_stages.append(stage.model_copy(update={"parallel": True}))
+        else:
+            new_stages.append(stage)
+
+    return config.model_copy(update={"stages": new_stages})
+
+
+def compile(  # noqa: A001
+    intent: str | Path | dict,
+    *,
+    template: str | Path | None = None,
+    pipeline_id: str | None = None,
+    output_dir: str | Path | None = None,
+    variables: dict[str, str] | None = None,
+    cognition_registry: dict[str, dict[str, str]] | None = None,
+) -> Path:
+    """Transform an intent (interview YAML, dict, or NL string) into a pipeline YAML.
+
+    Pipeline:
+        1. resolve_intent()              — normalise input to IntentData
+        2. select_template()             — find the template YAML
+        3. evaluate_context()            — build variable substitution context
+        4. hydrate_template()            — load + flatten + substitute
+        4b. prune_stages()              — remove stages whose prune_when matches constraints
+        4c. compute_parallelism()        — annotate parallel stages
+        4d. _apply_cognition_resolution() — resolve cognition profiles to models
+        5. validate_dag()                — reject cycles / shared-output conflicts
+        6. write_yaml()                  — serialise to disk
+        7. return output path
+
+    Args:
+        intent:             Interview YAML path, dict, or NL string.
+        template:           Optional explicit template filename or path.
+        pipeline_id:        Optional pipeline ID; auto-generated if omitted.
+        output_dir:         Output directory; defaults to .clawpipe/<pipeline_id>.
+        variables:          Extra variable overrides (highest priority).
+        cognition_registry: Optional mapping of profile name → model settings dict.
+                            When provided, stages with cognition configs are resolved
+                            to concrete model identifiers in the output YAML.
+
+    Returns:
+        Path to the written pipeline.yaml file.
+    """
+    from clawpipe.dag import validate_dag
+
+    # 1. Resolve intent
+    intent_data = resolve_intent(Path(intent) if isinstance(intent, str) and Path(intent).exists() else intent)
+
+    # 2. Select template
+    template_path = select_template(intent_data, template)
+
+    # 3. Evaluate context
+    resolved_pipeline_id = pipeline_id or str(uuid.uuid4())[:8]
+    context = evaluate_context(intent_data, resolved_pipeline_id, variables)
+
+    # 4. Hydrate template
+    config, inline_contracts, prune_conditions = hydrate_template(template_path, context)
+
+    # 4a. Warn about any unresolved ${...} placeholders in stage commands
+    _UNRESOLVED_PATTERN = re.compile(r"\$\{[^}]+\}")
+    for stage in config.stages:
+        if stage.command and _UNRESOLVED_PATTERN.search(stage.command):
+            unresolved = _UNRESOLVED_PATTERN.findall(stage.command)
+            warnings.warn(
+                f"Stage '{stage.name}' has unresolved placeholders: {unresolved}. "
+                "Check that all required variables are provided in interview_answers or variables.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+    # 4b. Prune stages whose prune_when conditions match the intent constraints
+    config = prune_stages(config, intent_data.constraints, prune_conditions)
+
+    # 4c. Annotate parallel stages from DAG waves
+    config = compute_parallelism(config)
+
+    # 4d. Resolve cognition profiles to concrete model settings
+    config, model_overrides = _apply_cognition_resolution(config, cognition_registry)
+
+    # 5. Validate DAG
+    validate_dag(config.stages, config.paths)
+
+    # 6. Write to disk
+    resolved_output_dir = (
+        Path(output_dir) if output_dir is not None
+        else Path.cwd() / ".clawpipe" / resolved_pipeline_id
+    )
+    return write_yaml(config, resolved_output_dir, inline_contracts, model_overrides)

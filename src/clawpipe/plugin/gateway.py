@@ -38,7 +38,13 @@ def handle_tool_call(payload: dict[str, Any]) -> dict[str, Any]:
             pipeline_id = payload.get("pipeline_id")
             approved = payload.get("approved")
             runner = PipelineRunner(config_path)
-            envelope = runner.resume(pipeline_id, approved=approved)
+            envelope = runner.resume(
+                pipeline_id,
+                approved=approved,
+                stage_result=payload.get("stage_result"),
+                stage_error=payload.get("stage_error"),
+                cost=payload.get("cost"),
+            )
             return envelope.model_dump(exclude_none=True)
 
         elif action == "show":

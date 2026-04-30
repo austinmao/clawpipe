@@ -110,7 +110,12 @@ def check_stalled(
             if started_at is None:
                 continue
 
-            duration_s = (now - started_at).total_seconds()
+            last_activity = started_at
+            last_heartbeat = _parse_dt(stage.get("last_heartbeat"))
+            if last_heartbeat is not None and last_heartbeat > last_activity:
+                last_activity = last_heartbeat
+
+            duration_s = (now - last_activity).total_seconds()
             stall_threshold = stage_timeout * stall_multiplier
 
             if duration_s > stall_threshold:

@@ -1,12 +1,20 @@
-"""Output contract assertion runner for ClawPipe pipeline stages."""
+"""Output contract assertion runner for ClawPipe pipeline stages.
+
+v0.1.0 — file-based assertions (file_exists, yaml_valid, contains, word_count_min)
+v0.8.0 — inline contract verification (required_keys, output_format, rubric scoring)
+"""
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
+
+if TYPE_CHECKING:
+    from clawpipe.models import OutputContractInline, RubricScore
 
 
 class ContractViolation(Exception):
@@ -199,3 +207,194 @@ def run_contract_assertions(
             path=str(contract_path),
             violations=violations,
         )
+
+
+# ---------------------------------------------------------------------------
+# v0.8.0 — Inline contract verification (agentic foundation)
+# ---------------------------------------------------------------------------
+
+
+def extract_meaningful_content(raw: str) -> str:
+    """Extract meaningful text from potentially JSON-wrapped agent output.
+
+    Handles the ``openclaw agent --json`` envelope format:
+    ``{"result": {"payloads": [{"text": "..."}]}}`` or
+    ``{"result": {"text": "..."}}``.
+
+    Returns the extracted text, or the original string if not a JSON envelope.
+    """
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            # Try openclaw agent --json envelope formats
+            result = parsed.get("result")
+            if isinstance(result, dict):
+                payloads = result.get("payloads")
+                if isinstance(payloads, list) and payloads:
+                    text = payloads[0].get("text")
+                    if text:
+                        return str(text)
+                text = result.get("text")
+                if text:
+                    return str(text)
+    except (json.JSONDecodeError, IndexError, TypeError):
+        pass
+    return raw
+
+
+def verify_output_format(content: str, expected_format: str) -> list[str]:
+    """Verify content matches expected format after JSON envelope unwrapping.
+
+    Args:
+        content: Raw stage output content.
+        expected_format: Expected format (yaml, json, text, tsx, html).
+
+    Returns:
+        List of violation strings (empty means pass).
+    """
+    # Unwrap JSON envelopes first
+    unwrapped = extract_meaningful_content(content)
+
+    if expected_format == "text":
+        return []
+
+    if expected_format == "yaml":
+        try:
+            yaml.safe_load(unwrapped)
+            return []
+        except yaml.YAMLError as e:
+            return [f"output_format=yaml: content is not valid YAML: {e}"]
+
+    if expected_format == "json":
+        try:
+            json.loads(unwrapped)
+            return []
+        except json.JSONDecodeError as e:
+            return [f"output_format=json: content is not valid JSON: {e}"]
+
+    if expected_format == "tsx":
+        if "<" in unwrapped and ">" in unwrapped:
+            return []
+        return ["output_format=tsx: content does not contain JSX-like tags"]
+
+    if expected_format == "html":
+        stripped = unwrapped.strip()
+        if not stripped.startswith("<!") and "<html" not in stripped[:500].lower():
+            return [
+                "output_format=html: content does not appear to be HTML "
+                f"(first 100 chars: {stripped[:100]!r})"
+            ]
+        return []
+
+    return [f"output_format={expected_format}: unknown format"]
+
+
+def verify_required_keys(content: str, required_keys: list[str]) -> list[str]:
+    """Verify YAML content contains all required keys.
+
+    Args:
+        content: Raw stage output (may be JSON envelope wrapped).
+        required_keys: Keys that must be present at the top level.
+
+    Returns:
+        List of violation strings (empty means pass).
+    """
+    unwrapped = extract_meaningful_content(content)
+
+    try:
+        parsed = yaml.safe_load(unwrapped)
+    except yaml.YAMLError:
+        return [
+            f"required_keys: output is not valid YAML. Content preview: "
+            f"{unwrapped[:200]!r}"
+        ]
+
+    if not isinstance(parsed, dict):
+        return [
+            f"required_keys: output is not a YAML mapping (got {type(parsed).__name__}). "
+            f"Content preview: {unwrapped[:200]!r}"
+        ]
+
+    missing = [k for k in required_keys if k not in parsed]
+    if missing:
+        return [f"required_keys: missing keys: {missing}"]
+    return []
+
+
+def score_rubric(
+    evaluator_output: dict[str, Any],
+    rubric: dict[str, Any],
+    pass_score: float = 80.0,
+) -> "RubricScore":
+    """Score evaluator output against rubric dimensions.
+
+    Args:
+        evaluator_output: Dict with dimension names as keys and scores (0-100) as values.
+        rubric: Dict mapping dimension names to objects with ``weight`` attribute/key.
+        pass_score: Minimum composite score to pass.
+
+    Returns:
+        RubricScore with per-dimension scores, weighted composite, and pass/fail.
+    """
+    from clawpipe.models import RubricScore
+
+    dimension_scores: dict[str, float] = {}
+    weighted_sum = 0.0
+
+    for dim_name, dim_config in rubric.items():
+        weight = dim_config.weight if hasattr(dim_config, "weight") else dim_config.get("weight", 0.0)
+        score = float(evaluator_output.get(dim_name, 0.0))
+        dimension_scores[dim_name] = score
+        weighted_sum += weight * score
+
+    composite = round(weighted_sum, 2)
+    return RubricScore(
+        dimension_scores=dimension_scores,
+        composite=composite,
+        passed=composite >= pass_score,
+        pass_score=pass_score,
+    )
+
+
+def verify_output_contract(
+    stage_output_path: str | Path,
+    output_contract: "OutputContractInline | None",
+    output_format: str | None = None,
+) -> list[str]:
+    """Run format + key + rubric verification on stage output.
+
+    Verification order:
+    1. output_format (if set)
+    2. required_keys (if set)
+    3. rubric scoring is NOT done here — it requires evaluator output,
+       not the stage's own output. Rubric scoring is triggered separately.
+
+    Args:
+        stage_output_path: Path to the stage output file.
+        output_contract: Parsed inline output contract (or None).
+        output_format: Expected output format (or None).
+
+    Returns:
+        List of violation strings (empty means pass).
+    """
+    path = Path(stage_output_path)
+    if not path.exists():
+        return [f"stage_output file not found: {stage_output_path}"]
+
+    content = path.read_text()
+    if not content.strip():
+        return ["stage_output file is empty"]
+
+    violations: list[str] = []
+
+    # 1. Format verification
+    if output_format:
+        violations.extend(verify_output_format(content, output_format))
+        if violations:
+            return violations  # fail fast on format — keys won't be meaningful
+
+    # 2. Required keys verification
+    if output_contract and output_contract.required_keys:
+        violations.extend(verify_required_keys(content, output_contract.required_keys))
+
+    return violations
