@@ -1,0 +1,129 @@
+interview_template: transcript-rubric-update
+pipeline:
+  name: "transcript-rubric-update"
+  description: "Fireflies → parse transcripts → propose rubric updates → operator approval → apply"
+variables:
+  transcript_dir: "docs/artifacts/sales-calls"
+  proposals_output: "docs/artifacts/rubric-proposals-${run_date}"
+  rubrics_dir: "tenants/ceremonia/rubrics"
+  run_date: ""
+  days_back: "30"
+cognition:
+  profile: standard
+  reasoning_effort: medium
+phases:
+  retrieve:
+    cognition:
+      profile: simple
+      reasoning_effort: low
+    stages:
+      - name: download-transcripts
+        type: command
+        command: doppler run -- node scripts/download-sales-call-transcripts.mjs
+        output_format: text
+        output_contract:
+          required_keys: []
+
+  analysis:
+    cognition:
+      profile: extended
+      reasoning_effort: high
+    stages:
+      - name: parse-transcripts
+        type: agent_dispatch
+        agent_id: operations/knowledge-curator
+        output_format: markdown
+        depends_on: [download-transcripts]
+        command: >-
+          You are analyzing sales call transcripts to find rubric-relevant insights.
+          Produce a complete proposals document now — do not ask clarifying questions.
+
+          TRANSCRIPT DIRECTORY: ${transcript_dir}
+          Read all .md files in that directory. Each file is one sales call.
+
+          RUBRICS DIRECTORY: ${rubrics_dir}
+          Read each rubric file to understand current facts before proposing additions.
+
+          FOR EACH TRANSCRIPT:
+          1. Read the Full Transcript section (speaker-labeled lines)
+          2. Extract facts that Austin states (prices, dates, names, stats, framing language)
+          3. Check if each fact matches, contradicts, or adds to the existing rubric
+          4. Flag discrepancies for operator confirmation
+
+          PROPOSAL FORMAT — group by rubric file:
+          ### ADDITION|CORRECTION — <short title>
+          **Source:** <call date> <prospect name>
+          **Rubric:** <rubric filename>
+          **Proposed text:** <exact bullet text in rubric format>
+          **Why:** <one sentence on why agents need this>
+          [**Operator flag:** <if Austin's direct confirmation is needed>]
+
+          PRIVACY RULES:
+          - Omit personal health details, diagnoses, medication names
+          - Omit prospect identifying details (email, phone, employer)
+          - If a prospect requested privacy on a topic, skip that content
+
+          DELIVERABLE: Complete markdown proposals file.
+          End with a summary table: N proposals across M rubrics, N_flagged flagged.
+
+          Write the proposals now.
+
+  approval:
+    cognition:
+      profile: simple
+      reasoning_effort: low
+    stages:
+      - name: save-proposals
+        type: agent_dispatch
+        agent_id: operations/knowledge-curator
+        output_format: markdown
+        depends_on: [parse-transcripts]
+        command: >-
+          Save the proposals from parse-transcripts to: ${proposals_output}.md
+
+          Read $CLAWPIPE_ARTIFACTS/parse-transcripts/output.md and write its full contents
+          to ${proposals_output}.md. Then output a one-line confirmation:
+            saved: "${proposals_output}.md"
+
+      - name: operator-review
+        type: approval
+        depends_on: [save-proposals]
+        preview_template: >-
+          Rubric proposals saved to ${proposals_output}.md.
+          Review the file, then approve to apply confirmed items.
+          Operator-flagged items will NOT be applied without per-item confirmation.
+
+  apply:
+    cognition:
+      profile: standard
+      reasoning_effort: medium
+    stages:
+      - name: apply-rubric-updates
+        type: agent_dispatch
+        agent_id: operations/knowledge-curator
+        output_format: yaml
+        depends_on: [operator-review]
+        condition: "$operator-review.approved"
+        command: >-
+          Apply the approved rubric proposals to the rubric files.
+          Do not ask clarifying questions. Present each non-flagged item and apply it.
+
+          PROPOSALS FILE: ${proposals_output}.md
+          RUBRICS DIRECTORY: ${rubrics_dir}
+
+          RULES:
+          1. For each proposal NOT marked "Operator flag:", apply it immediately
+          2. For each proposal marked "Operator flag:", ask the operator per item:
+             "FLAGGED: <title>. Apply? [yes/no]"
+          3. When applying:
+             - Add bullet to correct ## Facts section: `- <fact> — *claims_source[]: <source>*`
+             - Bump version (patch for additions, minor for corrections)
+             - Update last_updated to today
+             - Append to ## Changelog
+          4. Never guess at flagged items — skip if operator does not confirm
+
+          DELIVERABLE — output as YAML:
+            applied: (count of changes applied)
+            skipped: (count skipped by operator)
+            flagged_pending: (count still awaiting Austin confirmation)
+            modified_rubrics: (list of rubric filenames changed)

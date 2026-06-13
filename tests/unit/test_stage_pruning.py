@@ -63,8 +63,8 @@ class TestStagePruning:
         with open(output) as f:
             data = yaml.safe_load(f)
 
-        # All 15 stages from template should survive when no pruning constraints
-        assert len(data["stages"]) == 15
+        # All 17 stages survive when no pruning constraints (spec-170: +preflight +design-system-load)
+        assert len(data["stages"]) == 17
 
     def test_dangling_depends_on_cleaned(self, tmp_path):
         """T039: When a pruned stage is referenced in depends_on, the reference is removed."""
@@ -122,3 +122,20 @@ class TestPruneConditionEdgeCases:
         from clawpipe.factory import _evaluate_prune_expr
         assert _evaluate_prune_expr("intent.flag == false", {"flag": "false"}) is True
         assert _evaluate_prune_expr("intent.flag == true", {"flag": "true"}) is True
+
+    def test_prune_or_compound_any_clause_prunes(self):
+        """Compound `A or B` prunes when EITHER clause matches (codex-gate merge)."""
+        from clawpipe.factory import _evaluate_prune_expr
+        expr = "intent.seo == false or skip_seo == 'true'"
+        # First clause matches (seo=False) → prune.
+        assert _evaluate_prune_expr(expr, {"seo": False}) is True
+        # Second clause matches (skip_seo='true'), bare key, no intent. prefix → prune.
+        assert _evaluate_prune_expr(expr, {"seo": True, "skip_seo": "true"}) is True
+        # Neither matches → keep.
+        assert _evaluate_prune_expr(expr, {"seo": True, "skip_seo": "false"}) is False
+
+    def test_prune_bare_key_without_intent_prefix(self):
+        """A clause without the `intent.` prefix resolves against constraints."""
+        from clawpipe.factory import _evaluate_prune_expr
+        assert _evaluate_prune_expr("skip_seo == 'true'", {"skip_seo": "true"}) is True
+        assert _evaluate_prune_expr("skip_seo == 'true'", {"skip_seo": "false"}) is False

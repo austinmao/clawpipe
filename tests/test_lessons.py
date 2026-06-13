@@ -34,7 +34,6 @@ from clawpipe.models import PrimingEffectiveness, SkillCandidate, SkillCandidate
 def clean_lessons_env(monkeypatch):
     """Clear lesson-related env vars before each test."""
     monkeypatch.delenv("CLAWPIPE_PRIOR_FAILURES", raising=False)
-    monkeypatch.delenv("CLAWPIPE_MEM0_CONTEXT", raising=False)
     monkeypatch.delenv("CLAWPIPE_LLM_JUDGE", raising=False)
 
 
@@ -263,42 +262,6 @@ def test_prime_lessons_empty_runs_sets_empty_list(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_mem0_dual_write_mock(tmp_path):
-    """When Mem0 is available, the top 5 error signatures are written to it."""
-    pipeline_type = "website-build"
-
-    # Create 6 runs each with a distinct failure
-    errors = [
-        "connection refused at port 8080",
-        "schema validation failed: missing field",
-        "file not found: output.yaml",
-        "429 Too Many Requests",
-        "permission denied: /etc/hosts",
-        "SyntaxError: invalid syntax",
-    ]
-    for i, error in enumerate(errors, start=1):
-        run_dir = tmp_path / f"run-{i:03d}"
-        log_file = run_dir / "logs" / "pipeline.jsonl"
-        _write_jsonl(
-            log_file,
-            [_stage_failed_event(f"run-{i:03d}", "build", "external", error, pipeline_type=pipeline_type)],
-        )
-
-    mock_mem0_client = MagicMock()
-    mock_mem0_client.add.return_value = {"id": "mem0-abc"}
-
-    with patch("clawpipe.lessons.MemoryClient", return_value=mock_mem0_client, create=True):
-        prime_lessons(
-            runs_dir=tmp_path,
-            pipeline_type=pipeline_type,
-            max_prior_runs=5,
-            mem0_namespace="operations-coordinator",
-        )
-
-    # add() should have been called for each of the top 5 signatures
-    assert mock_mem0_client.add.call_count <= 5
-    assert mock_mem0_client.add.call_count >= 1
-
 
 def test_mem0_unavailable_does_not_block_lessons(tmp_path):
     """If Mem0 is unavailable (ImportError or timeout), lessons still complete."""
@@ -316,9 +279,7 @@ def test_mem0_unavailable_does_not_block_lessons(tmp_path):
         lessons = prime_lessons(
             runs_dir=tmp_path,
             pipeline_type=pipeline_type,
-            max_prior_runs=5,
-            mem0_namespace="operations-coordinator",
-        )
+            max_prior_runs=5)
 
     # Lessons still extracted
     assert lessons is not None
@@ -444,44 +405,6 @@ def test_invalidate_stale_cache(tmp_path):
 # v0.2.0: prime_lessons Mem0 retrieval
 # ---------------------------------------------------------------------------
 
-
-def test_prime_lessons_sets_mem0_context(tmp_path):
-    """prime_lessons sets CLAWPIPE_MEM0_CONTEXT env var with Mem0 search results."""
-    pipeline_type = "website-build"
-    run_dir = tmp_path / "run-001"
-    log_file = run_dir / "logs" / "pipeline.jsonl"
-    _write_jsonl(
-        log_file,
-        [_stage_failed_event("run-001", "build", "external", "connection refused")],
-    )
-
-    # Mock Mem0 search_lessons to return results via _try_read_mem0_context
-    mock_results = [
-        {"memory": "Pipeline failure: connection refused in stage build", "score": 0.9},
-        {"memory": "Pipeline failure: timeout in stage deploy", "score": 0.7},
-    ]
-
-    with patch(
-        "clawpipe.integrations.mem0.search_lessons",
-        return_value=mock_results,
-    ):
-        prime_lessons(
-            runs_dir=tmp_path,
-            pipeline_type=pipeline_type,
-            max_prior_runs=5,
-        )
-
-    mem0_ctx = os.environ.get("CLAWPIPE_MEM0_CONTEXT")
-    assert mem0_ctx is not None, "CLAWPIPE_MEM0_CONTEXT should be set after prime_lessons"
-
-    parsed = json.loads(mem0_ctx)
-    assert isinstance(parsed, list)
-    assert len(parsed) == 2
-
-
-# ---------------------------------------------------------------------------
-# v0.5.0: measure_priming_effectiveness
-# ---------------------------------------------------------------------------
 
 
 def _write_state_yaml(run_dir: Path, pipeline_name: str, status: str, primed: bool) -> None:

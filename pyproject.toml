@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "clawpipe"
-version = "0.6.0"
+version = "0.7.0"
 description = "Config-driven pipeline orchestration engine for OpenClaw"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -25,6 +25,16 @@ dev = [
     "fastmcp>=3.1.0",
 ]
 mcp = ["fastmcp>=3.1.0"]
+# Photo-ingestion stages (spec-179): register-r2 / storage_backend lazy-import
+# boto3 (R2 S3 API) and the manifest vision backend lazy-imports Pillow. They are
+# optional so the generic engine stays lean, but the gateway photo-ingest worker
+# MUST install this extra (`pip install -e "clawpipe[photos]"`) or private/R2
+# ingestion fails at runtime with a (clear) ImportError. Declared here so a fresh
+# venv is correct rather than relying on a hand-installed boto3 (codex-gate).
+photos = [
+    "boto3>=1.34",
+    "Pillow>=10.0",
+]
 
 [project.scripts]
 clawpipe = "clawpipe.cli:main"
@@ -43,6 +53,7 @@ ignore = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]
 addopts = "-v"
 asyncio_mode = "auto"
 markers = [

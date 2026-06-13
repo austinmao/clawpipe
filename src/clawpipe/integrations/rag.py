@@ -1,9 +1,10 @@
 """RAG (Retrieval-Augmented Generation) integration for ClawPipe.
 
-Retrieves context chunks from Mem0 and local lesson files to enrich
-stage execution with historical knowledge.
+Retrieves context chunks from local lesson files to enrich stage execution
+with historical knowledge.
 
 v0.5.0: validate_retrieval (stale-chunk filter), update_helpfulness (chunk tracking)
+v0.6.0 (spec-130): Mem0 backend removed; lessons-only retrieval.
 """
 
 from __future__ import annotations
@@ -15,45 +16,6 @@ from typing import Any
 
 from clawpipe.models import RAGChunk
 
-
-def retrieve_from_mem0(
-    query: str,
-    pipeline_name: str,
-    threshold: float = 0.5,
-) -> list[RAGChunk]:
-    """Retrieve context chunks from Mem0 for a given query.
-
-    Calls search_lessons from the mem0 integration, converts results
-    to RAGChunk objects with source="mem0", and filters by threshold.
-    Returns empty list on failure (graceful degradation).
-    """
-    try:
-        from clawpipe.integrations.mem0 import search_lessons
-
-        results = search_lessons(pipeline_name, query)
-        if results is None:
-            return []
-
-        chunks: list[RAGChunk] = []
-        for result in results:
-            score = result.get("score", 0.7)
-            if score < threshold:
-                continue
-            content = result.get("memory", result.get("content", ""))
-            metadata: dict[str, Any] = {
-                k: v for k, v in result.items() if k not in ("memory", "content", "score")
-            }
-            chunks.append(
-                RAGChunk(
-                    source="mem0",
-                    content=content,
-                    relevance_score=score,
-                    metadata=metadata,
-                )
-            )
-        return chunks
-    except Exception:
-        return []
 
 
 def retrieve_from_lessons(
@@ -136,7 +98,7 @@ def retrieve_context(
 ) -> list[RAGChunk]:
     """Aggregate context chunks from requested sources.
 
-    Supported sources: "mem0", "lessons".
+    Supported sources: "lessons" (Mem0 removed in v0.6.0 / spec-130).
     After aggregation, filters stale chunks older than *max_age_days*
     using metadata ``ts`` field (via ``validate_retrieval``).
     Returns top 5 chunks sorted by relevance_score descending.
@@ -144,14 +106,7 @@ def retrieve_context(
     all_chunks: list[RAGChunk] = []
 
     for source in sources:
-        if source == "mem0":
-            chunks = retrieve_from_mem0(
-                query=stage_name,
-                pipeline_name=pipeline_name,
-                threshold=threshold,
-            )
-            all_chunks.extend(chunks)
-        elif source == "lessons":
+        if source == "lessons":
             if lessons_dir is not None:
                 chunks = retrieve_from_lessons(
                     lessons_dir=lessons_dir,

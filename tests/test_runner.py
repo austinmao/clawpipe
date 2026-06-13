@@ -1118,7 +1118,7 @@ def test_runner_rag_graceful_degradation(tmp_path):
             {
                 "name": "generate",
                 "command": f"bash {FIXTURES}/scripts/stage-pass.sh",
-                "rag_sources": ["mem0"],
+                "rag_sources": ["lessons"],
                 "rag_threshold": 0.5,
             },
         ],
@@ -2614,3 +2614,35 @@ def test_runner_skill_stage_contract_passes(tmp_path):
         envelope = runner.run(pipeline_id="skill-012", args={})
 
     assert envelope.status == "ok"
+
+
+def test_run_does_not_mutate_caller_args(tmp_path):
+    """run() must copy args at the boundary (codex-gate H2).
+
+    A caller-owned args dict must NOT gain the auto-set run_artifacts key, or two
+    concurrent runs sharing one dict would cross-wire their artifact paths.
+    """
+    import yaml
+
+    config = {
+        "pipeline": {"name": "no-mutate", "version": "1.0"},
+        "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+        "stages": [
+            {"name": "only", "command": f"bash {FIXTURES}/scripts/stage-pass.sh"},
+        ],
+        "paths": {
+            "base": str(tmp_path / "runs" / "${pipeline_id}"),
+            "artifacts": "${base}/artifacts",
+            "logs": "${base}/logs",
+        },
+    }
+    config_path = tmp_path / "no-mutate.yaml"
+    config_path.write_text(yaml.dump(config))
+
+    runner = PipelineRunner(config_path=str(config_path))
+    caller_args = {"tenant_id": "acme"}
+    runner.run(pipeline_id="nm-001", args=caller_args)
+
+    # The caller's dict is untouched — no run_artifacts injected.
+    assert caller_args == {"tenant_id": "acme"}
+    assert "run_artifacts" not in caller_args

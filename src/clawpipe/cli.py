@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
-from typing import Optional
+from typing import Any, Optional
 
 
 def _output(data: dict, as_json: bool) -> None:
@@ -37,13 +39,209 @@ def _is_success_status(status: str) -> bool:
     )
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    """Execute: clawpipe run --config <path> [--pipeline-id <id>] [--url <url>] [--json]"""
+# A pipeline name is a trusted basename, never a path. Mirrors the gateway's
+# clawpipe pipeline_name guard (gateway-plugins/clawpipe/index.ts).
+_PIPELINE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+def _find_repo_pipelines_dir():
+    """Trusted in-repo `pipelines/` dir, anchored to the repo root, or None.
+
+    Walks up from CWD to the first ancestor containing a `.git` marker (dir for a
+    normal clone, file for a git worktree) and returns `<repo-root>/pipelines`.
+    Anchoring on `.git` — not "first ancestor with a `pipelines/` dir" — prevents
+    a nested `pipelines/` (e.g. `memory/pipelines/`) from hijacking resolution
+    when the gateway runs from a subtree.
+
+    Returns None when no `.git` ancestor exists (stripped/archive runtime): there
+    is NO safe way to trust a `<cwd>/pipelines` dir whose configs run command
+    stages, so the caller must rely on an explicit `CLAWPIPE_PIPELINES_DIR`
+    (set by the gateway) rather than a cwd-relative guess.
+    """
     from pathlib import Path
 
-    config_path = args.config
+    start = Path.cwd()
+    for d in (start, *start.parents):
+        if (d / ".git").exists():
+            return d / "pipelines"
+    return None
 
-    # Validate config exists
+
+def _resolve_within_root(candidate, root):
+    """Resolve `candidate` only if it exists AND stays inside `root`.
+
+    Returns (resolved_str_or_None, error_or_None):
+      - (None, None)   -> candidate does not exist; caller tries the next source.
+      - (path, None)   -> candidate exists and is safely contained.
+      - (None, error)  -> candidate exists but escapes `root` (symlink/traversal).
+    """
+    if not candidate.exists():
+        return (None, None)
+    real = candidate.resolve()
+    root_real = root.resolve()
+    if real != root_real and root_real not in real.parents:
+        return (
+            None,
+            f"Refusing pipeline path that escapes its root {root_real}: "
+            f"{candidate} -> {real}",
+        )
+    return (str(candidate), None)
+
+
+def _resolve_pipeline_path(
+    config_path: Optional[str],
+    pipeline_name: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve the final pipeline config path from --config or --pipeline-name.
+
+    Returns (resolved_path, error_message). --config wins when both are provided.
+
+    --pipeline-name resolves in two places, in priority order:
+      1. in-repo `<CLAWPIPE_PIPELINES_DIR or <repo-root>/pipelines>/<name>.yaml`
+         — the canonical clawpipe DAG checked into the repo (Spec 141).
+      2. home-dir `<CLAWPIPE_WORKFLOWS_DIR or ~/.openclaw/workflows>/<name>.lobster`
+         — legacy lobster fixtures installed outside the repo.
+
+    The in-repo `.yaml` wins on purpose: a stale home-dir lobster (e.g. the
+    `campaign-with-assets` localhost stub that returned `127.0.0.1:3001` preview
+    URLs) must NEVER shadow the real in-repo pipeline the orchestrator now drives.
+
+    Trust boundary (codex-gate hardening): a pipeline name is interpolated into a
+    filesystem path AND clawpipe configs contain executable command stages, so
+    `pipeline_name` is validated against a strict basename pattern (no `..`, `/`,
+    or absolute paths), every resolved candidate must stay inside its configured
+    root (symlink-escape guard), and an explicitly-set-but-invalid
+    `CLAWPIPE_PIPELINES_DIR` fails closed rather than silently falling through to
+    a legacy lobster.
+    """
+    from pathlib import Path
+
+    if config_path:
+        # If bare filename doesn't exist in CWD, search package templates dir
+        if not Path(config_path).exists() and "/" not in config_path and "\\" not in config_path:
+            try:
+                import importlib.resources as _pkg
+                tmpl = _pkg.files("clawpipe").joinpath("templates", config_path)
+                if tmpl.is_file():
+                    return (str(tmpl), None)
+            except Exception:
+                pass
+        return (config_path, None)
+    if not pipeline_name:
+        return (None, "No config specified. Use --config <path> or --pipeline-name <name>.")
+    if not _PIPELINE_NAME_RE.match(pipeline_name):
+        return (
+            None,
+            f"Invalid pipeline_name '{pipeline_name}': must match "
+            f"{_PIPELINE_NAME_RE.pattern} (no path separators, '..', or absolute paths).",
+        )
+
+    # 1. Explicitly-configured canonical root is AUTHORITATIVE: resolve
+    # <name>.yaml within it or fail closed. Never fall through to a legacy
+    # lobster — a configured pipelines root that exists but lacks the YAML
+    # (or points at the wrong tree) must not let a stale same-name lobster
+    # shadow the intended repo DAG.
+    env_dir = os.environ.get("CLAWPIPE_PIPELINES_DIR")
+    if env_dir:
+        pipelines_dir = Path(env_dir)
+        if not pipelines_dir.is_dir():
+            return (
+                None,
+                f"CLAWPIPE_PIPELINES_DIR is set but is not a directory: {pipelines_dir}",
+            )
+        yaml_candidate = pipelines_dir / f"{pipeline_name}.yaml"
+        resolved, contain_err = _resolve_within_root(yaml_candidate, pipelines_dir)
+        if contain_err:
+            return (None, contain_err)
+        if resolved:
+            return (resolved, None)
+        return (
+            None,
+            f"Config file not found: pipeline-name='{pipeline_name}' not in "
+            f"CLAWPIPE_PIPELINES_DIR ({pipelines_dir}); legacy lobster fallback is "
+            f"disabled when a canonical pipelines root is explicitly configured.",
+        )
+
+    # 2. Default (no explicit root): discovered in-repo `pipelines/<name>.yaml`,
+    # then legacy home-dir `<name>.lobster` fallback (e.g. the Spec-123
+    # `campaign-with-assets` fixture). Same containment guard applies to both.
+    #
+    # When no `.git` repo root is found (stripped/archive runtime), the in-repo
+    # YAML lookup is SKIPPED rather than trusting a cwd-relative `pipelines/`
+    # whose configs run command stages — production sets CLAWPIPE_PIPELINES_DIR
+    # explicitly (handled above). The home-dir lobster fallback is `$HOME`-anchored
+    # (not cwd-relative), so it stays safe to consult.
+    pipelines_dir = _find_repo_pipelines_dir()
+    yaml_candidate = pipelines_dir / f"{pipeline_name}.yaml" if pipelines_dir else None
+    if yaml_candidate is not None:
+        resolved, contain_err = _resolve_within_root(yaml_candidate, pipelines_dir)
+        if contain_err:
+            return (None, contain_err)
+        if resolved:
+            return (resolved, None)
+
+    workflows_dir = Path(
+        os.environ.get("CLAWPIPE_WORKFLOWS_DIR") or (Path.home() / ".openclaw" / "workflows")
+    )
+    lobster_candidate = workflows_dir / f"{pipeline_name}.lobster"
+    resolved, contain_err = _resolve_within_root(lobster_candidate, workflows_dir)
+    if contain_err:
+        return (None, contain_err)
+    if resolved:
+        return (resolved, None)
+
+    yaml_desc = str(yaml_candidate) if yaml_candidate is not None else (
+        "<no .git repo root; set CLAWPIPE_PIPELINES_DIR>"
+    )
+    return (
+        None,
+        f"Config file not found: pipeline-name='{pipeline_name}' resolved to "
+        f"neither {yaml_desc} nor {lobster_candidate}",
+    )
+
+
+def _parse_arg_pairs(arg_list: Optional[list[str]]) -> tuple[dict[str, str], Optional[str]]:
+    """Parse --arg KEY=VALUE pairs into a dict. Returns (args, error_message)."""
+    args_dict: dict[str, str] = {}
+    if not arg_list:
+        return (args_dict, None)
+    for item in arg_list:
+        if "=" not in item:
+            return (
+                {},
+                f"Malformed --arg '{item}': expected key=value format.",
+            )
+        key, value = item.split("=", 1)
+        if not key:
+            return ({}, f"Malformed --arg '{item}': empty key.")
+        args_dict[key] = value
+    return (args_dict, None)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """Execute: clawpipe run [--config <path> | --pipeline-name <name>] [--arg k=v ...] [--pipeline-id <id>] [--url <url>] [--json]"""
+    from pathlib import Path
+
+    # Stage-level direct invocation: clawpipe run <stage-name> [stage-specific-flags]
+    stage_name = getattr(args, "stage", None)
+    if stage_name and not getattr(args, "config", None) and not getattr(args, "pipeline_name", None):
+        extra = getattr(args, "extra_args", [])
+        return _run_stage_direct(stage_name, extra)
+
+    config_path, resolve_err = _resolve_pipeline_path(
+        getattr(args, "config", None),
+        getattr(args, "pipeline_name", None),
+    )
+    if resolve_err:
+        code = "CONFIG_NOT_FOUND" if "Config file not found" in resolve_err else None
+        data = _error_json(resolve_err, code) if code else _error_json(resolve_err)
+        if args.json:
+            print(json.dumps(data))
+        else:
+            print(f"Error: {resolve_err}", file=sys.stderr)
+        return 1
+
+    # Validate config exists (--config path may not exist if user typo'd)
     if not Path(config_path).exists():
         data = _error_json(f"Config file not found: {config_path}", "CONFIG_NOT_FOUND")
         if args.json:
@@ -52,13 +250,23 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"Error: Config file not found: {config_path}", file=sys.stderr)
         return 1
 
+    user_args, arg_err = _parse_arg_pairs(getattr(args, "arg", None))
+    if arg_err:
+        data = _error_json(arg_err)
+        if args.json:
+            print(json.dumps(data))
+        else:
+            print(f"Error: {arg_err}", file=sys.stderr)
+        return 1
+
     from clawpipe.runner import PipelineRunner
 
     runner = PipelineRunner(config_path, thoroughness=getattr(args, "thoroughness", None))
     try:
-        runner_args = {}
+        runner_args: dict[str, Any] = dict(user_args)
         if getattr(args, "url", None):
             runner_args["url"] = args.url
+            runner_args.setdefault("target_url", args.url)
 
         envelope = runner.run(
             pipeline_id=args.pipeline_id,
@@ -440,7 +648,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ── run ──────────────────────────────────────────────────────────────────
     run_p = subparsers.add_parser("run", help="Execute a pipeline")
-    run_p.add_argument("--config", "-c", required=True, help="Path to pipeline YAML config")
+    run_p.add_argument("--config", "-c", default=None, help="Path to pipeline YAML config (mutually optional with --pipeline-name)")
+    run_p.add_argument(
+        "--pipeline-name",
+        default=None,
+        help="Pipeline name; resolves to $CLAWPIPE_WORKFLOWS_DIR/<name>.lobster "
+             "(default ~/.openclaw/workflows). Overridden by --config when both set.",
+    )
+    run_p.add_argument(
+        "--arg",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help="Template variable for command substitution (repeatable, e.g. --arg slug=foo --arg title=Bar)",
+    )
     run_p.add_argument("--pipeline-id", default=None, help="Unique run identifier (auto-generated if omitted)")
     run_p.add_argument("--url", default=None, help="Runtime URL argument for pipelines that fetch a site")
     run_p.add_argument("--json", action="store_true", help="Output result as JSON")
@@ -452,6 +673,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_p.add_argument("--reasoning-mode", default=None, choices=["simple", "standard", "extended", "auto"],
                        help="Override default reasoning mode for all stages (v0.2.0)")
+    run_p.add_argument(
+        "stage",
+        nargs="?",
+        default=None,
+        help="Stage name for direct invocation (without --config/--pipeline-name)",
+    )
     run_p.set_defaults(func=cmd_run)
 
     # ── validate ─────────────────────────────────────────────────────────────
@@ -574,9 +801,122 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_stage_direct(stage_name: str, extra_args: list) -> int:
+    """Directly invoke a named stage class, bypassing pipeline orchestration."""
+    import argparse as _ap
+
+    # Drop empty-string tokens. A template that forwards an optional flag via a
+    # bare ${dry_run} renders to '' (empty) when the flag is off, because the
+    # command runner shlex.quote()s every substitution — so `... --out x ${dry_run}`
+    # becomes `... --out x ''`, and that stray '' makes argparse fail with
+    # "unrecognized arguments". An empty CLI token is never meaningful to these
+    # stage parsers (all values are non-empty paths/ids), so strip them. Mirrors
+    # the live-flag guard's sys.argv fix (codex-gate / spec-179 defect #3 class).
+    extra_args = [a for a in extra_args if a != ""]
+
+    if stage_name == "photo-semantic-tag":
+        from clawpipe.stages.photo_semantic_tag import PhotoSemanticTagStage
+        p = _ap.ArgumentParser(prog=f"clawpipe run {stage_name}")
+        p.add_argument("--input-dir", required=True)
+        p.add_argument("--output", required=True)
+        p.add_argument("--device", default="cpu")
+        p.add_argument("--no-clip", action="store_true")
+        p.add_argument("--rename", action="store_true")
+        p.add_argument("--concepts", default=None)
+        p.add_argument("--max-images", type=int, default=None)
+        sa = p.parse_args(extra_args)
+        stage = PhotoSemanticTagStage(
+            input_dir=sa.input_dir,
+            output=sa.output,
+            device=sa.device,
+            no_clip=sa.no_clip,
+            rename=sa.rename,
+            concepts=sa.concepts,
+            max_images=sa.max_images,
+        )
+        print(json.dumps(stage.run()))
+        return 0
+
+    if stage_name == "vision-tag":
+        from clawpipe.stages import vision_tag
+        return vision_tag.main(extra_args)
+
+    if stage_name == "register-r2":
+        from clawpipe.stages import register_r2
+        return register_r2.main(extra_args)
+
+    if stage_name == "photo-gbrain-index":
+        # The photo-upload pipeline's index phase invokes
+        # `clawpipe run photo-gbrain-index ...`; without this branch it fell through
+        # to "Unknown stage" → exit 1 and the whole pipeline failed at the index
+        # stage on any deploy lacking the OpenClaw skill fallback (codex-gate).
+        # photo_gbrain_index exposes run(Namespace)->dict (not main(list)->int), so
+        # parse the C4 CLI contract here and print its output-contract dict.
+        from clawpipe.stages import photo_gbrain_index
+        p = _ap.ArgumentParser(prog=f"clawpipe run {stage_name}")
+        p.add_argument("--metadata", required=True)
+        p.add_argument("--source-id", required=True)
+        p.add_argument("--out", required=True)
+        p.add_argument("--dry-run", action="store_true")
+        p.add_argument("--priorities", default=None)
+        p.add_argument("--home", default=None)
+        sa = p.parse_args(extra_args)
+        print(json.dumps(photo_gbrain_index.run(sa)))
+        return 0
+
+    if stage_name == "photo-fill":
+        from clawpipe.stages.photo_fill import PhotoFillStage
+        p = _ap.ArgumentParser(prog=f"clawpipe run {stage_name}")
+        p.add_argument("--manifest-path", required=True)
+        p.add_argument("--output-manifest", required=True)
+        p.add_argument("--build-phase", default="hifi")
+        p.add_argument("--tenant-id", default=None)
+        p.add_argument("--max-concurrency", type=int, default=5)
+        p.add_argument("--timeout-per-gap", type=int, default=30)
+        p.add_argument("--budget-limit", type=float, default=None)
+        sa = p.parse_args(extra_args)
+        stage = PhotoFillStage(
+            manifest_path=sa.manifest_path,
+            output_manifest=sa.output_manifest,
+            build_phase=sa.build_phase,
+            tenant_id=sa.tenant_id,
+            max_concurrency=sa.max_concurrency,
+            timeout_per_gap=sa.timeout_per_gap,
+            budget_limit=sa.budget_limit,
+        )
+        result = stage.run()
+        print(json.dumps(result))
+        if result.get("degrade_gate_exceeded"):
+            # T042: halt the pipeline DAG before deploy-preview — an
+            # all-typographic/degraded page must never auto-deploy "green".
+            print(
+                "clawpipe photo-fill: aggregate-degrade gate exceeded "
+                f"(degraded_ratio={result.get('degraded_ratio')})",
+                file=sys.stderr,
+            )
+            return 4
+        return 0
+
+    print(f"Unknown stage for direct invocation: {stage_name!r}", file=sys.stderr)
+    return 1
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args, extra_args = parser.parse_known_args(argv)
+    args.extra_args = extra_args  # forwarded to stage dispatch
+
+    # Reject unknown flags for all paths except stage-direct invocation
+    if extra_args:
+        _is_stage_direct = (
+            getattr(args, "func", None) is cmd_run
+            and getattr(args, "stage", None)
+            and not getattr(args, "config", None)
+            and not getattr(args, "pipeline_name", None)
+        )
+        if not _is_stage_direct:
+            print(f"clawpipe: error: unrecognized arguments: {' '.join(extra_args)}", file=sys.stderr)
+            return 2
 
     if args.subcommand is None:
         parser.print_help()

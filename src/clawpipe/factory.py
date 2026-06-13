@@ -848,52 +848,37 @@ def hydrate_template(
 # ---------------------------------------------------------------------------
 
 # Pattern: "intent.<key> == <value>" where value is true, false, or a quoted string
+# Single clause: ``intent.<key> == <value>`` or bare ``<key> == <value>``.
+# The ``intent.`` prefix is optional so compound expressions can reference both
+# intent constraints and plain variables (e.g. ``skip_seo``).
 _PRUNE_EXPR_PATTERN = re.compile(
-    r"^\s*intent\.(\w+)\s*==\s*(true|false|\"[^\"]*\"|'[^']*')\s*$",
+    r"^\s*(?:intent\.)?(\w+)\s*==\s*(true|false|\"[^\"]*\"|'[^']*')\s*$",
     re.IGNORECASE,
 )
 
 
-def _evaluate_prune_expr(expression: str, constraints: dict[str, Any]) -> bool:
-    """Evaluate a prune_when expression against the given constraints.
-
-    Supported format: ``intent.<key> == <value>``
-    where ``<value>`` is ``true``, ``false``, or a quoted string.
-
-    Uses only string parsing — no eval()/exec().
-
-    Returns:
-        True if the stage should be pruned (condition matches), False otherwise.
-    """
-    match = _PRUNE_EXPR_PATTERN.match(expression)
+def _evaluate_single_prune_clause(clause: str, constraints: dict[str, Any]) -> bool | None:
+    """Evaluate one ``<key> == <value>`` clause. Returns None if unparseable."""
+    match = _PRUNE_EXPR_PATTERN.match(clause)
     if not match:
-        # Unrecognised expression: log a warning and do not prune
-        warnings.warn(
-            f"Unrecognised prune_when expression (stage kept): {expression!r}",
-            UserWarning,
-            stacklevel=3,
-        )
-        return False
+        return None
 
     key = match.group(1)
     raw_value = match.group(2).lower()
 
-    # Parse the expected value from the expression
     if raw_value == "true":
         expected: Any = True
     elif raw_value == "false":
         expected = False
     else:
-        # Strip surrounding quotes for string values
         expected = raw_value.strip("\"'")
 
-    # Look up the actual constraint value; if not present, do not prune
+    # Look up the actual constraint value; if not present, this clause does not prune.
     if key not in constraints:
         return False
 
     actual = constraints[key]
 
-    # Normalise: if expected is bool, coerce actual to bool for comparison
     if isinstance(expected, bool):
         if isinstance(actual, bool):
             return actual == expected
@@ -902,6 +887,31 @@ def _evaluate_prune_expr(expression: str, constraints: dict[str, Any]) -> bool:
         return False
 
     return str(actual).lower() == str(expected).lower()
+
+
+def _evaluate_prune_expr(expression: str, constraints: dict[str, Any]) -> bool:
+    """Evaluate a prune_when expression against the given constraints.
+
+    Supported format: one or more ``[intent.]<key> == <value>`` clauses joined by
+    ``or`` (the stage is pruned if ANY clause matches), where ``<value>`` is
+    ``true``, ``false``, or a quoted string.
+
+    Uses only string parsing — no eval()/exec().
+
+    Returns:
+        True if the stage should be pruned (any clause matches), False otherwise.
+    """
+    clauses = re.split(r"\s+or\s+", expression, flags=re.IGNORECASE)
+    results = [_evaluate_single_prune_clause(c, constraints) for c in clauses]
+    if any(r is None for r in results):
+        # At least one clause is unparseable: warn and do not prune (fail-open keeps the stage).
+        warnings.warn(
+            f"Unrecognised prune_when expression (stage kept): {expression!r}",
+            UserWarning,
+            stacklevel=3,
+        )
+        return False
+    return any(results)
 
 
 def prune_stages(
@@ -1196,8 +1206,15 @@ def compile(  # noqa: A001
                 stacklevel=2,
             )
 
-    # 4b. Prune stages whose prune_when conditions match the intent constraints
-    config = prune_stages(config, intent_data.constraints, prune_conditions)
+    # 4b. Prune stages whose prune_when conditions match the effective intent.
+    # Template defaults establish authoritative opt-out defaults such as
+    # include_presentation=false; explicit intent/variables override them.
+    prune_context = {
+        **dict(config.variables or {}),
+        **context,
+        **intent_data.constraints,
+    }
+    config = prune_stages(config, prune_context, prune_conditions)
 
     # 4c. Annotate parallel stages from DAG waves
     config = compute_parallelism(config)

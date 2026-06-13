@@ -279,14 +279,6 @@ Generated: 2026-03-25
   - **[Medium] Weak assertion pattern** (line 34): `assert "pipe-001/build" in call_kwargs.kwargs.get("name", call_kwargs.args[0] if call_kwargs.args else "")` — overly defensive, checking kwargs OR args. If the API changes to positional, the test silently adapts instead of failing.
 - **Severity**: High
 
-### tests/integrations/test_paperclip.py
-- **Test count**: 8
-- **Mock count**: 8 (patch: 6, MagicMock: 2)
-- **Issues**:
-  - **[High] Over-mocking — 100% mocked, zero integration tests**: Same pattern as test_clawwrap.py. Every test patches httpx entirely. No respx-based test validates request construction.
-  - **[Medium] Weak assertion** (line 28): `assert result is not None` without checking the actual structure matches expectations.
-- **Severity**: High
-
 ### tests/integrations/test_rag.py
 - **Test count**: 18
 - **Mock count**: 6 (patch: 6)
@@ -307,7 +299,7 @@ Generated: 2026-03-25
 - **Fixture count**: 7
 - **Mock count**: 3 (patch: 3, MagicMock: 3)
 - **Issues**:
-  - **[Medium] Unused fixtures**: `mock_paperclip`, `mock_opik`, and `mock_agent_squad` are defined as session/function fixtures but are only used in `test_runner.py` (mock_opik) and nowhere else for the other two. Grep shows `mock_paperclip` is never referenced by any test. `mock_agent_squad` is also unreferenced.
+  - **[Medium] Unused fixtures**: `mock_opik` and `mock_agent_squad` are defined as session/function fixtures but `mock_opik` is only used in `test_runner.py` and `mock_agent_squad` is unreferenced.
 - **Severity**: Medium
 
 ---
@@ -325,14 +317,13 @@ Generated: 2026-03-25
 | 7 | test_triggers.py | Fragile datetime patching, should use freezegun or time-machine | High | 182-213 |
 | 8 | test_runner.py | Weak assertion `status in ("failed", "ok")` | High | 622 |
 | 9 | integrations/test_opik.py | Over-mocking (12 mocks / 10 tests), no real Opik test | High | all |
-| 10 | integrations/test_paperclip.py | Over-mocking (8/8), no respx integration test | High | all |
 | 11 | plugin/test_gateway.py | Over-mocking (18/21), no real PipelineRunner integration | High | all |
 | 12 | test_adversarial.py | os.environ.pop without monkeypatch | High | 242-257 |
 | 13 | test_reasoning.py | run_react_loop tests 100% mocked, no real subprocess test | Medium | all |
 | 14 | test_reflection.py | Mixed mock/real in same class, mock test verifies call counts only | Medium | 196-217 |
 | 15 | test_validation.py | Weak assertion `result is None or result` | Medium | 184 |
 | 16 | test_lessons.py | Range assertion `1 <= call_count <= 5` instead of exact | Medium | 297 |
-| 17 | conftest.py | Unused fixtures: mock_paperclip, mock_agent_squad | Medium | 58-109 |
+| 17 | conftest.py | Unused fixtures: mock_agent_squad | Medium | 58-109 |
 | 18 | test_cli.py | Weak assertion accepts any of 4 statuses | Low | 203 |
 | 19 | test__state_minimal.py | Unused import `time` at module level | Low | 5 |
 | 20 | test_retry.py | TDD artifact: try/except ImportError should be removed | Low | 194-205 |
@@ -359,10 +350,7 @@ Replace manual `os.environ.pop("CLAWPIPE_MODEL", None)` / try-finally restoratio
 ### 6. [High] integrations/test_opik.py — Add respx or real-SDK integration test
 Add at least one test that exercises real Opik SDK behavior (even if against a test server or with `respx`). Current 12-mock / 10-test ratio means the tests only verify that `MagicMock` returns what was configured.
 
-### 7. [High] integrations/test_paperclip.py — Add respx integration test
-Add respx-based tests to validate request URL paths, JSON bodies, and error handling. Same pattern as the fix for test_clawwrap.py.
-
-### 8. [High] plugin/test_gateway.py — Add one real-runner integration test
+### 7. [High] plugin/test_gateway.py — Add one real-runner integration test
 Add at least one test that calls `handle_tool_call({"action": "run", ...})` with a real minimal pipeline config (using fixture scripts) and verifies the returned dict has correct structure from a real `Envelope.model_dump()`.
 
 ### 9. [High] test_triggers.py:182-213 — Replace datetime patching with freezegun
@@ -378,7 +366,7 @@ Add a test that exercises `auto_recover` with a real stalled state file, verifie
 Replace `assert callable(tools["run"])` with an actual invocation: call `tools["run"](config_path="/tmp/nonexistent.yaml", pipeline_id="test")` and verify it returns an error dict (since the config does not exist). This tests real delegation.
 
 ### 13. [Medium] conftest.py — Remove unused fixtures
-Remove or mark as `@pytest.fixture(autouse=False)` the `mock_paperclip` and `mock_agent_squad` fixtures. They inflate the conftest and are never used by any test. Verify with `rg mock_paperclip` and `rg mock_agent_squad`.
+Remove or mark as `@pytest.fixture(autouse=False)` the `mock_agent_squad` fixture. It inflates the conftest and is never used by any test. Verify with `rg mock_agent_squad`.
 
 ### 14. [Medium] test_reasoning.py — Add one real-subprocess ReAct test
 Add a test in `TestRunReactLoop` that uses a real bash script (via `tmp_path`) instead of mocking `execute_stage`. The script should echo a success message. This validates the ReAct loop end-to-end.
@@ -394,7 +382,7 @@ The ClawPipe test suite is structurally sound with good TDD discipline. The majo
 
 The weaknesses concentrate in two areas:
 
-1. **Integration module tests** (clawwrap, paperclip, opik, gateway plugin): These are 100% mock-based with zero real HTTP validation. The outbound gate (`clawwrap`) is particularly concerning as a security boundary.
+1. **Integration module tests** (clawwrap, opik, gateway plugin): These are 100% mock-based with zero real HTTP validation. The outbound gate (`clawwrap`) is particularly concerning as a security boundary.
 
 2. **Environment pollution**: Several tests modify `os.environ` directly (lessons, adversarial) or use shared filesystem paths outside `tmp_path` (runner), creating fragile test ordering dependencies.
 

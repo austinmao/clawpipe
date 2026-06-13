@@ -1,9 +1,10 @@
 """ClawPipe lessons: failure extraction and priming from pipeline event logs.
 
-v0.1.0: extract_lessons, prime_lessons, normalize_error_signature, _try_write_to_mem0
+v0.1.0: extract_lessons, prime_lessons, normalize_error_signature
 v0.2.0: evaluate_with_llm_judge, track_error_frequency, check_skill_evolution,
-        invalidate_stale_cache, prime_lessons upgraded with Mem0 retrieval
+        invalidate_stale_cache
 v0.5.0: measure_priming_effectiveness, mine_event_log, transform_to_principle
+v0.6.0 (spec-130): Mem0 backend removed; file-based lesson tracking only.
 """
 
 import json
@@ -17,12 +18,6 @@ from typing import Optional
 
 from clawpipe.models import LessonType, PrimingEffectiveness, SkillCandidate, SkillCandidateStatus, SkillCandidateType
 
-
-# MemoryClient is imported from mem0 if available; tests patch this symbol.
-try:
-    from mem0 import MemoryClient  # type: ignore
-except ImportError:
-    MemoryClient = None  # type: ignore
 
 
 def normalize_error_signature(error: str, max_length: int = 150) -> str:
@@ -105,7 +100,6 @@ def prime_lessons(
     runs_dir: str | Path,
     pipeline_type: str,
     max_prior_runs: int = 5,
-    mem0_namespace: Optional[str] = None,
 ) -> list[dict]:
     """Read last N pipeline runs, aggregate failure lessons.
 
@@ -120,7 +114,6 @@ def prime_lessons(
         runs_dir: directory containing run subdirectories
         pipeline_type: pipeline type to filter runs by
         max_prior_runs: maximum number of prior runs to read
-        mem0_namespace: optional Mem0 namespace to write top lessons to
 
     Returns:
         list of lesson dicts
@@ -150,47 +143,12 @@ def prime_lessons(
                 if not lesson_pipeline_name or lesson_pipeline_name == pipeline_type:
                     all_lessons.append(lesson)
 
-    # Optionally write top lessons to Mem0 (best-effort)
-    if mem0_namespace is not None:
-        _try_write_to_mem0(all_lessons[:5], mem0_namespace)
-
     # Set the env var
     env_value = json.dumps(all_lessons)
     os.environ["CLAWPIPE_PRIOR_FAILURES"] = env_value
 
-    # v0.2.0: Also query Mem0 for prior failure context (best-effort)
-    mem0_context = _try_read_mem0_context(pipeline_type)
-    if mem0_context is not None:
-        os.environ["CLAWPIPE_MEM0_CONTEXT"] = mem0_context
-    else:
-        os.environ["CLAWPIPE_MEM0_CONTEXT"] = "[]"
-
     return all_lessons
 
-
-def _try_write_to_mem0(lessons: list[dict], namespace: str) -> None:
-    """Attempt to write lessons to Mem0. Silently skips on any error.
-
-    Uses the module-level MemoryClient symbol so unit tests can patch it
-    via patch("clawpipe.lessons.MemoryClient", ...).
-    """
-    import sys
-    try:
-        # Access the module-level MemoryClient (patchable by tests)
-        current_module = sys.modules[__name__]
-        mem0_cls = getattr(current_module, "MemoryClient", None)
-        if mem0_cls is None:
-            return
-        client = mem0_cls()
-        for lesson in lessons:
-            text = (
-                f"Pipeline failure: {lesson.get('error_signature', '')} "
-                f"in stage {lesson.get('stage', '')} "
-                f"(class: {lesson.get('failure_class', '')})"
-            )
-            client.add(text, user_id=namespace)
-    except (ImportError, Exception):
-        pass
 
 
 # ---------------------------------------------------------------------------
@@ -528,29 +486,6 @@ def invalidate_stale_cache(
 
     return removed_count
 
-
-# ---------------------------------------------------------------------------
-# v0.2.0: Mem0 retrieval helper for prime_lessons
-# ---------------------------------------------------------------------------
-
-
-def _try_read_mem0_context(pipeline_type: str) -> Optional[str]:
-    """Attempt to query Mem0 for prior failure context via the integrations module.
-
-    Returns a JSON string of results, or None on failure/unavailability.
-    """
-    try:
-        from clawpipe.integrations.mem0 import search_lessons
-
-        results = search_lessons(
-            pipeline_name=pipeline_type,
-            query=f"pipeline failures for {pipeline_type}",
-        )
-        if results:
-            return json.dumps(results)
-    except (ImportError, Exception):
-        pass
-    return None
 
 
 # ---------------------------------------------------------------------------

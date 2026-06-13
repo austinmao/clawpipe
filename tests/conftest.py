@@ -5,6 +5,17 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+# Prefer THIS checkout's clawpipe over any editable install pointing at a
+# different worktree. Must happen in conftest (loaded before any test module
+# imports clawpipe) so the WHOLE suite sees one consistent module identity —
+# purging sys.modules from inside a single test file poisons class identity
+# for every other test (spec-176 review: 66 cross-test failures).
+_SRC = str((Path(__file__).resolve().parent / ".." / "src").resolve())
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+for _mod in [m for m in list(sys.modules) if m == "clawpipe" or m.startswith("clawpipe.")]:
+    del sys.modules[_mod]
+
 import pytest
 import yaml
 
@@ -52,18 +63,6 @@ def sample_state(tmp_pipeline_dir):
         "args": {},
         "audit": [],
     }
-
-
-@pytest.fixture
-def mock_paperclip():
-    """Mock Paperclip integration — HTTP client stubbed."""
-    with patch("clawpipe.integrations.paperclip.httpx") as mock_httpx:
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"id": "pclip-123", "status": "open"}
-        mock_httpx.post.return_value = mock_response
-        mock_httpx.patch.return_value = mock_response
-        yield mock_httpx
 
 
 @pytest.fixture

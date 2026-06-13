@@ -55,36 +55,61 @@ def execute_stage(
         subprocess.TimeoutExpired: if command exceeds timeout
     """
     import os
+    import signal as _signal
     cmd_parts = shlex.split(command)
     merged_env = {**os.environ, **(env or {})}
 
     start = time.monotonic()
+    # H5 (codex-gate Pass 2 HIGH): use Popen + start_new_session so grandchildren
+    # (e.g. psql spawned by asset-write.sh) are placed in a new process group.
+    # On timeout we kill the whole group, not just the direct bash child, which
+    # prevents the grandchild from committing the DB transaction after the runner
+    # has recorded the stage as timed out (duplicate-write hazard).
+    proc = subprocess.Popen(
+        cmd_parts,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        env=merged_env,
+        shell=False,  # NEVER shell=True — security requirement
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            cmd_parts,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=cwd,
-            env=merged_env,
-            shell=False,  # NEVER shell=True — security requirement
-        )
+        stdout, stderr = proc.communicate(timeout=timeout)
         duration = time.monotonic() - start
         return StageResult(
             name=name,
             exit_code=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
+            stdout=stdout,
+            stderr=stderr,
             duration_s=duration,
             attempt=attempt,
         )
-    except subprocess.TimeoutExpired as e:
+    except subprocess.TimeoutExpired:
         duration = time.monotonic() - start
+        # Kill the entire process group (TERM, then KILL after grace) so any
+        # forked grandchildren cannot continue past the timeout.
+        try:
+            os.killpg(proc.pid, _signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, _signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = "", ""
         return StageResult(
             name=name,
             exit_code=124,  # timeout exit code convention
-            stdout="",
-            stderr=f"Stage timed out after {timeout}s",
+            stdout=stdout or "",
+            stderr=(stderr or "") + f"\nStage timed out after {timeout}s (process group killed)",
             duration_s=duration,
             attempt=attempt,
         )

@@ -1,0 +1,40 @@
+{
+  "a.heic": {
+    "caption": "Two women sitting together on a couch, soft daylight",
+    "tags": ["women", "indoors", "calm", "daylight", "couch", "sitting"]
+  },
+  "b.heic": {
+    "caption": "A group of people laughing around a wooden dining table",
+    "tags": ["group", "laughter", "dining", "indoors", "community"]
+  },
+  "c.jpg": {
+    "caption": "Sunlit mountain trail with pine trees on both sides",
+    "tags": ["outdoors", "mountain", "trail", "pine", "sunlight", "nature"]
+  },
+  "d.jpg": {
+    "caption": "Close-up of hands holding ceramic mugs over a rustic table",
+    "tags": ["hands", "mugs", "ceramic", "rustic", "warmth", "indoors"]
+  },
+  "e.png": {
+    "caption": "Young woman reading a book in a hammock by the ocean",
+    "tags": ["woman", "reading", "hammock", "ocean", "outdoors", "relaxation"]
+  },
+  "f.heic": {
+    "caption": "Overhead shot of a vibrant farmers market stall with colorful vegetables",
+    "tags": ["market", "vegetables", "colorful", "food", "outdoors", "overhead"]
+  },
+  "err_refused.heic": {
+    "error": "vision_refused"
+  },
+  "err_unavailable.jpg": {
+    "error": "vision_unavailable"
+  },
+  "g.jpeg": {
+    "caption": "Couple walking along a misty forest path in autumn",
+    "tags": ["couple", "forest", "autumn", "mist", "path", "outdoors"]
+  },
+  "h.heic": {
+    "caption": "Children playing with bubbles in a sunny backyard garden",
+    "tags": ["children", "bubbles", "garden", "sunny", "play", "outdoors"]
+  }
+}

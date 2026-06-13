@@ -73,8 +73,12 @@ def _resolve_paths(paths: dict, pipeline_id: str) -> dict:
 
 
 def _resolve_template_path(template: str | None, paths: dict[str, str], pipeline_id: str) -> str | None:
-    """Resolve ${pipeline_id} and known ${path_key} references in a template string."""
-    if not template:
+    """Resolve ${pipeline_id} and known ${path_key} references in a template string.
+
+    An inline output_contract is a dict, not a path — return None so callers treat
+    it as "no file path" (the inline contract is verified directly by the runner).
+    """
+    if not template or not isinstance(template, str):
         return None
 
     resolved = template.replace("${pipeline_id}", pipeline_id)
@@ -101,6 +105,28 @@ def _resolve_runtime_command(
     return resolved
 
 
+def _resolve_env_value(
+    value: str,
+    paths: dict[str, str],
+    args: dict[str, Any],
+    pipeline_id: str,
+) -> str:
+    """Resolve ``${var}`` placeholders in a stage env value.
+
+    Mirrors _resolve_runtime_command but WITHOUT shlex quoting — env values
+    must stay raw (quoting would embed literal quote chars in the payload).
+    Unknown placeholders are left verbatim so contract lint can flag them.
+    """
+    if not value or "${" not in value:
+        return value
+    resolved = value.replace("${pipeline_id}", str(pipeline_id))
+    for key, val in paths.items():
+        resolved = resolved.replace(f"${{{key}}}", str(val))
+    for key, val in args.items():
+        resolved = resolved.replace(f"${{{key}}}", str(val))
+    return resolved
+
+
 def _resolve_skill_md_path(skill_name: str, workspace_cwd: str | None = None) -> str | None:
     """Return an explicit SKILL.md path when the managed skill exists locally."""
     managed_root = os.getenv("OPENCLAW_MANAGED_SKILLS_DIR")
@@ -119,7 +145,7 @@ def _resolve_skill_md_path(skill_name: str, workspace_cwd: str | None = None) ->
 
 def _is_contract_spec_path(path: str | None) -> bool:
     """Return True when the output_contract points to a YAML contract spec."""
-    if not path:
+    if not path or not isinstance(path, str):
         return False
     lowered = path.lower()
     return ("${" not in path) and (lowered.endswith(".yaml") or lowered.endswith(".yml"))
@@ -171,6 +197,49 @@ def _resolve_json_path(data: dict[str, Any] | None, path: str) -> Any | None:
         else:
             return None
     return current
+
+
+def _resolve_stage_json_path(state: dict[str, Any], path: str) -> Any | None:
+    """Resolve paths like `stage-name.output.bundle_digest` from run state."""
+    stage_name, _, rest = path.partition(".")
+    if not stage_name or not rest:
+        return None
+    for stage in state.get("stages", []):
+        if stage.get("name") == stage_name:
+            return _resolve_json_path(stage, rest)
+    return None
+
+
+def _knowledge_approval_bundle_digest(
+    stage_cfg: StageConfig,
+    state: dict[str, Any],
+    log_path: Path | None = None,
+) -> str | None:
+    cfg = stage_cfg.knowledge_approval or {}
+    path = cfg.get("bundle_digest_path")
+    if not isinstance(path, str) or not path:
+        return None
+    value = _resolve_stage_json_path(state, path)
+    if value is not None:
+        return str(value)
+
+    stage_name, _, rest = path.partition(".")
+    if rest.startswith("output.") and log_path and log_path.exists():
+        try:
+            from clawpipe.event_log import filter_events
+            for ev in reversed(filter_events(log_path, "stage_completed")):
+                if ev.get("stage") != stage_name:
+                    continue
+                stdout = ev.get("stdout", "")
+                if not stdout:
+                    continue
+                parsed = json.loads(stdout)
+                value = _resolve_json_path({"output": parsed}, rest)
+                if value is not None:
+                    return str(value)
+        except (json.JSONDecodeError, OSError):
+            return None
+    return None
 
 
 _THOROUGHNESS_ORDER = {
@@ -380,6 +449,14 @@ class PipelineRunner:
                            or config.defaults.get("backoff", "exponential"),
             })
 
+        # Merge template variable defaults with caller-provided args (caller wins).
+        merged_args = {**(config.variables or {}), **args}
+
+        # Auto-set run_artifacts when empty — prevents EACCES from resolving to a root path.
+        if not merged_args.get("run_artifacts"):
+            merged_args["run_artifacts"] = str(run_dir / "artifacts")
+
+
         state = {
             "pipeline_id": pipeline_id,
             "pipeline_name": config.pipeline["name"] if isinstance(config.pipeline, dict) else config.pipeline.name,
@@ -388,7 +465,7 @@ class PipelineRunner:
             "started_at": _now_iso(),
             "completed_at": None,
             "stages": stages,
-            "args": args,
+            "args": merged_args,
             "audit": [],
         }
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -419,12 +496,31 @@ class PipelineRunner:
     def _count_remaining(self, stages: list) -> int:
         return sum(1 for s in stages if s["status"] in ("pending", "running", "awaiting_approval"))
 
-    def _depends_satisfied(self, stage_cfg, stage_statuses: dict) -> bool:
-        """Return True if all depends_on stages are in a terminal state."""
+    def _depends_satisfied(
+        self, stage_cfg, stage_statuses: dict, stage_cfg_map: dict | None = None
+    ) -> bool:
+        """Return True if every depends_on stage has reached a satisfying terminal state.
+
+        Non-optional failed dependencies must block downstream execution. This
+        prevents a failed Presentation dispatch or malformed handoff from allowing
+        Campaign approval, publish, or record-create stages to proceed.
+
+        A dependency marked ``optional: true`` is terminal even when it fails:
+        ``failed`` (alongside ``completed``/``skipped``/``partial``) is treated as
+        a satisfied dependency so downstream stages are not stalled by an optional
+        stage that did not succeed.
+        """
+        satisfied_terminal = ("completed", "skipped", "partial")
         for dep in (stage_cfg.depends_on or []):
             dep_status = stage_statuses.get(dep, "pending")
-            if dep_status not in ("completed", "skipped", "partial", "failed"):
-                return False
+            if dep_status in satisfied_terminal:
+                continue
+            dep_cfg = (stage_cfg_map or {}).get(dep)
+            dep_is_optional = bool(getattr(dep_cfg, "optional", False))
+            # An optional dependency is terminal on failure and does not block.
+            if dep_status == "failed" and dep_is_optional:
+                continue
+            return False
         return True
 
     def _condition_satisfied(self, stage_cfg, stages: list) -> bool:
@@ -612,7 +708,14 @@ class PipelineRunner:
             )
         return task_desc
 
-    def _build_dispatch_data(self, stage_cfg, artifacts_path: str | None = None) -> tuple[str, str, dict]:
+    def _build_dispatch_data(
+        self,
+        stage_cfg,
+        artifacts_path: str | None = None,
+        paths: dict[str, str] | None = None,
+        args: dict[str, Any] | None = None,
+        pipeline_id: str = "",
+    ) -> tuple[str, str, dict]:
         """Build the dispatch payload for an agent_dispatch stage.
 
         When *artifacts_path* is provided it is included in ``dispatch_data``
@@ -627,6 +730,16 @@ class PipelineRunner:
         # v0.8.0 — resolve artifact references in task description
         _ref_limit = stage_cfg.inline_limit if stage_cfg.inline_limit else 4000
         task_desc = self._resolve_artifact_refs(task_desc, artifacts_path, max_chars_per_ref=_ref_limit)
+        # Forward stage prompt: as TASK INSTRUCTIONS (mirrors the skill-stage
+        # path) — resolved raw via _resolve_env_value, NOT shlex-quoted, since
+        # this is prose for an agent, not a shell command. Without this,
+        # instruction text on dispatch stages would silently never reach the
+        # agent (spec-176 review: the old notes: field was dropped entirely).
+        if stage_cfg.prompt:
+            _dispatch_prompt = _resolve_env_value(
+                stage_cfg.prompt, paths or {}, args or {}, pipeline_id
+            )
+            task_desc += "\n\nTASK INSTRUCTIONS:\n" + _dispatch_prompt
         dispatch_data: dict[str, object] = {
             "agent_id": agent_id,
             "task": task_desc,
@@ -642,6 +755,65 @@ class PipelineRunner:
             dispatch_data["publishes"] = stage_cfg.publishes
         return agent_id, task_desc, dispatch_data
 
+    def _build_run_summary(
+        self,
+        stages: list,
+        *,
+        pipeline_id: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> dict:
+        """Aggregate per-stage outputs into a run-level summary (spec-173).
+
+        Returns a dict with schema_version, pipeline_id, dry_run,
+        all_stages_full_richness, stages[], and optionally halted_at.
+        Top-level created_count/updated_count/skipped_count are also
+        included for backward-compat with T022 callers.
+        """
+        all_full = all(
+            not (s.get("output") or {}).get("degraded", False)
+            for s in stages
+            if s.get("status") == "completed"
+        )
+
+        stages_out: list[dict] = []
+        for s in stages:
+            out = s.get("output") or {}
+            _status_to_gate: dict[str, str] = {"completed": "pass", "failed": "halted"}
+            entry: dict = {
+                "name": s["name"],
+                "degraded": out.get("degraded", False),
+                "gate_outcome": _status_to_gate.get(s.get("status", ""), "n/a"),
+            }
+            if any(k in out for k in ("created_count", "updated_count", "skipped_count")):
+                entry["created"] = out.get("created_count", 0)
+                entry["updated"] = out.get("updated_count", 0)
+                entry["skipped"] = out.get("skipped_count", 0)
+            stages_out.append(entry)
+
+        result: dict = {
+            "schema_version": "173-1",
+            "pipeline_id": pipeline_id or "",
+            "dry_run": dry_run,
+            "all_stages_full_richness": all_full,
+            "stages": stages_out,
+        }
+
+        for s in stages:
+            if s.get("status") == "failed":
+                result["halted_at"] = s["name"]
+                break
+
+        for s in stages:
+            if s.get("status") == "completed":
+                out = s.get("output") or {}
+                if "created_count" in out or "updated_count" in out:
+                    for key in ("created_count", "updated_count", "skipped_count"):
+                        if key in out:
+                            result[key] = out[key]
+                    break
+
+        return result
+
     def run(self, pipeline_id: Optional[str] = None, args: Optional[dict] = None) -> Envelope:
         """Start a new pipeline run.
 
@@ -652,8 +824,15 @@ class PipelineRunner:
         """
         if pipeline_id is None:
             pipeline_id = str(uuid.uuid4())[:8]
-        if args is None:
-            args = {}
+        # Copy caller args at the boundary so per-run defaults never mutate the
+        # caller's dict — a shared args object would otherwise cross-wire the
+        # run_artifacts path between concurrent runs.
+        args = dict(args or {})
+
+        # Auto-set run_artifacts to the per-run directory if not provided by caller.
+        # Must happen before load_config so ${run_artifacts} resolves in command templates.
+        if not args.get("run_artifacts"):
+            args["run_artifacts"] = f"/tmp/clawpipe-runs/{pipeline_id}"
 
         config = load_config(self.config_path, args={"pipeline_id": pipeline_id, **args})
         run_dir = self._run_dir(config, pipeline_id)
@@ -742,6 +921,51 @@ class PipelineRunner:
                             error=str(e),
                             resumable=True,
                         )
+
+                    if stage_cfg.knowledge_approval:
+                        from clawpipe.approval import (
+                            KnowledgeApprovalTokenError,
+                            validate_knowledge_approval_token,
+                        )
+
+                        secret = os.getenv("CLAWPIPE_KNOWLEDGE_APPROVAL_SECRET", "")
+                        token = (metadata or {}).get("knowledge_approval_token")
+                        bundle_digest = _knowledge_approval_bundle_digest(stage_cfg, state, log_path)
+                        role = str(stage_cfg.knowledge_approval.get("role", "tenant-knowledge-approver"))
+                        if not token or not bundle_digest:
+                            return _make_envelope(
+                                EnvelopeStatus.FAILED.value, pipeline_id,
+                                failure_class=FailureClass.VALIDATION.value,
+                                error="knowledge approval token is required",
+                                resumable=True,
+                            )
+                        # Per-run replay prevention: maintain the set of already-used
+                        # tokens in persisted state so a token cannot be replayed even
+                        # across separate resume invocations / process restarts.
+                        used_tokens: set[str] = set(state.get("used_knowledge_approval_tokens", []))
+                        try:
+                            validate_knowledge_approval_token(
+                                token=str(token),
+                                secret=secret,
+                                tenant_id=str(state.get("args", {}).get("tenant_id", "")),
+                                run_id=pipeline_id,
+                                stage=stage_cfg.name,
+                                bundle_digest=bundle_digest,
+                                option=option_value,
+                                role=role,
+                                used_tokens=used_tokens,
+                                selection_manifest=(metadata or {}).get("selection_manifest"),
+                            )
+                        except KnowledgeApprovalTokenError as e:
+                            return _make_envelope(
+                                EnvelopeStatus.FAILED.value, pipeline_id,
+                                failure_class=FailureClass.VALIDATION.value,
+                                error=f"knowledge approval token invalid: {e}",
+                                resumable=True,
+                            )
+                        # Persist the consumed token so subsequent resumes reject replays.
+                        state["used_knowledge_approval_tokens"] = sorted(used_tokens)
+                        save_state(state, state_path)
 
                     response = build_approval_response(
                         option_value=option_value,
@@ -1288,6 +1512,7 @@ class PipelineRunner:
         while True:
             # Get current stage statuses
             stage_statuses = {s["name"]: s["status"] for s in state["stages"]}
+            depends_cfg_map = {s.name: s for s in config.stages}
 
             # Find ALL runnable stages (US3: wave-based dispatch)
             runnable = []
@@ -1295,7 +1520,9 @@ class PipelineRunner:
                 st = stage_statuses.get(stage_cfg.name, "pending")
                 if st != "pending":
                     continue
-                if not self._depends_satisfied(stage_cfg, stage_statuses):
+                if not self._depends_satisfied(
+                    stage_cfg, stage_statuses, depends_cfg_map
+                ):
                     continue
                 runnable.append(stage_cfg)
 
@@ -1487,6 +1714,21 @@ class PipelineRunner:
                     except Exception:
                         pass
 
+                    # Write run-summary.json (spec-173 FR-006/007)
+                    try:
+                        import json as _json
+                        _dry_run_flag = state.get("args", {}).get("dry_run", "")
+                        _run_summary = self._build_run_summary(
+                            state["stages"],
+                            pipeline_id=pipeline_id,
+                            dry_run=bool(_dry_run_flag),
+                        )
+                        (run_dir / "run-summary.json").write_text(
+                            _json.dumps(_run_summary, indent=2), encoding="utf-8"
+                        )
+                    except Exception as _e:
+                        emit_event(log_path, "run_summary_write_failed", error=str(_e))
+
                     return _make_envelope(
                         EnvelopeStatus.OK.value, pipeline_id,
                         stages_completed=completed_count,
@@ -1529,6 +1771,20 @@ class PipelineRunner:
                                     "remaining_stages": remaining_stages,
                                 },
                             )
+                    # Write run-summary.json for failed/halted runs (spec-173 FR-006/007)
+                    try:
+                        import json as _json
+                        _dry_run_flag = state.get("args", {}).get("dry_run", "")
+                        _run_summary = self._build_run_summary(
+                            state["stages"],
+                            pipeline_id=pipeline_id,
+                            dry_run=bool(_dry_run_flag),
+                        )
+                        (run_dir / "run-summary.json").write_text(
+                            _json.dumps(_run_summary, indent=2), encoding="utf-8"
+                        )
+                    except Exception as _e:
+                        emit_event(log_path, "run_summary_write_failed", error=str(_e))
                     break
 
             # --- US3: Wave dispatch — if multiple runnable command stages, run in parallel ---
@@ -1582,7 +1838,13 @@ class PipelineRunner:
                 _dispatch_paths = _resolve_paths(dict(config.paths), pipeline_id)
                 _dispatch_artifacts = _dispatch_paths.get("artifacts", str(run_dir / "artifacts"))
                 for dispatch_stage in dispatch_stages:
-                    agent_id, task_desc, dispatch_data = self._build_dispatch_data(dispatch_stage, artifacts_path=_dispatch_artifacts)
+                    agent_id, task_desc, dispatch_data = self._build_dispatch_data(
+                        dispatch_stage,
+                        artifacts_path=_dispatch_artifacts,
+                        paths=_dispatch_paths,
+                        args=state.get("args") or {},
+                        pipeline_id=pipeline_id,
+                    )
                     self._update_stage_status(
                         state, dispatch_stage.name, "running", state_path=state_path
                     )
@@ -1650,7 +1912,9 @@ class PipelineRunner:
                     for ak, av in (state.get("args") or {}).items():
                         _par_env[f"CLAWPIPE_{ak.upper()}"] = str(av)
                     for ek, ev in (sc.env or {}).items():
-                        _par_env[str(ek)] = str(ev)
+                        _par_env[str(ek)] = _resolve_env_value(
+                            str(ev), _par_paths, state.get("args") or {}, pipeline_id
+                        )
 
                     attempt_local = 0
                     while True:
@@ -1924,7 +2188,12 @@ class PipelineRunner:
             if stage_cfg.type == StageType.AGENT_DISPATCH:
                 _single_paths = _resolve_paths(dict(config.paths), pipeline_id)
                 _single_artifacts = _single_paths.get("artifacts", str(run_dir / "artifacts"))
-                agent_id, task_desc, dispatch_data = self._build_dispatch_data(stage_cfg, artifacts_path=_single_artifacts)
+                # Resolve ${run_artifacts} and other template vars in the task command
+                _resolved_cmd = _resolve_runtime_command(
+                    stage_cfg.command, _single_paths, state.get("args", {}), pipeline_id
+                )
+                _resolved_stage = stage_cfg.model_copy(update={"command": _resolved_cmd})
+                agent_id, task_desc, dispatch_data = self._build_dispatch_data(_resolved_stage, artifacts_path=_single_artifacts)
                 self._update_stage_status(state, stage_cfg.name, "running",
                                           state_path=state_path)
                 emit_event(log_path, "agent_dispatch_requested", stage=stage_cfg.name,
@@ -2030,6 +2299,17 @@ class PipelineRunner:
                         + "3. Return the COMPLETE HTML page. NOT JSON.\n"
                         + "4. Do NOT wrap response in conversational text or code blocks.\n"
                         + "5. Do NOT write files, make git commits, or use shell commands.\n"
+                    )
+                if stage_cfg.prompt:
+                    _skill_prompt = _resolve_runtime_command(
+                        stage_cfg.prompt,
+                        _skill_paths,
+                        state.get("args") or {},
+                        pipeline_id,
+                    )
+                    _skill_task += (
+                        "\n\nTASK INSTRUCTIONS:\n"
+                        f"{_skill_prompt}\n"
                     )
                 # v0.9.2: Inline prior stage artifacts into the task message
                 # so the gateway agent has context from completed dependencies.
@@ -2139,7 +2419,9 @@ class PipelineRunner:
                              {"CLAWPIPE_OUTPUT_CONTRACT": _resolved_output_contract}
                              if _resolved_output_contract else {}
                          ),
-                         **{str(k): str(v) for k, v in (stage_cfg.env or {}).items()}},
+                         **{str(k): _resolve_env_value(
+                                str(v), _skill_paths, state.get("args") or {}, pipeline_id
+                            ) for k, v in (stage_cfg.env or {}).items()}},
                 )
 
                 _ext = "html" if stage_cfg.output_format == OutputFormat.HTML else "json"
@@ -2327,6 +2609,37 @@ class PipelineRunner:
 
                     approval_data = present_approval_options(stage_cfg)
                     option_values = [o["value"] for o in approval_data["options"]]
+                    resume_token = f"rt_{secrets.token_hex(8)}"
+                    if stage_cfg.knowledge_approval:
+                        from clawpipe.approval import create_knowledge_approval_token
+
+                        secret = os.getenv("CLAWPIPE_KNOWLEDGE_APPROVAL_SECRET")
+                        bundle_digest = _knowledge_approval_bundle_digest(stage_cfg, state, log_path)
+                        if not secret:
+                            return _make_envelope(
+                                EnvelopeStatus.FAILED.value, pipeline_id,
+                                failure_class=FailureClass.VALIDATION.value,
+                                error="CLAWPIPE_KNOWLEDGE_APPROVAL_SECRET is required",
+                                resumable=False,
+                            )
+                        if not bundle_digest:
+                            return _make_envelope(
+                                EnvelopeStatus.FAILED.value, pipeline_id,
+                                failure_class=FailureClass.DATA.value,
+                                error="knowledge approval bundle digest could not be resolved",
+                                resumable=False,
+                            )
+                        knowledge_cfg = stage_cfg.knowledge_approval
+                        resume_token = create_knowledge_approval_token(
+                            secret=secret,
+                            tenant_id=str(state.get("args", {}).get("tenant_id", "")),
+                            run_id=pipeline_id,
+                            stage=stage_cfg.name,
+                            bundle_digest=bundle_digest,
+                            allowed_options=option_values,
+                            role=str(knowledge_cfg.get("role", "tenant-knowledge-approver")),
+                            ttl_seconds=int(knowledge_cfg.get("ttl_seconds", 3600)),
+                        )
 
                     self._update_stage_status(
                         state, stage_cfg.name, "awaiting_approval",
@@ -2457,8 +2770,21 @@ class PipelineRunner:
             for ak, av in (state.get("args") or {}).items():
                 _pipeline_env[f"CLAWPIPE_{ak.upper()}"] = str(av)
             for ek, ev in (stage_cfg.env or {}).items():
-                _pipeline_env[str(ek)] = str(ev)
+                _pipeline_env[str(ek)] = _resolve_env_value(
+                    str(ev), _seq_paths, state.get("args") or {}, pipeline_id
+                )
             _combined_env = {**_pipeline_env, **rag_env, **msg_env}
+
+            # Interview stages require an interactive chat session — skip in CLI/direct runs.
+            # skip_behavior: emit_absent means downstream deps treat absent output as ok.
+            if stage_cfg.type == StageType.INTERVIEW:
+                self._update_stage_status(state, stage_cfg.name, "skipped",
+                                          state_path=state_path)
+                emit_event(log_path, "stage_skipped", stage=stage_cfg.name,
+                          reason="interview stage requires interactive session",
+                          pipeline_id=pipeline_id)
+                save_state(state, state_path)
+                continue
 
             attempt = 0
             while True:

@@ -103,8 +103,8 @@ class TestCompile:
         assert output.exists()
         with open(output) as f:
             data = yaml.safe_load(f)
-        # Check all 15 stages from website-single-page template are present
-        assert len(data["stages"]) == 15
+        # Check all 17 stages present (spec-170: +preflight +design-system-load)
+        assert len(data["stages"]) == 17
         # Check variables resolved (no ${target_url} remaining)
         for stage in data["stages"]:
             if stage.get("command"):

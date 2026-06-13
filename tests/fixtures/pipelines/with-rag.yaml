@@ -9,7 +9,6 @@ stages:
   - name: generate-copy
     command: echo "copy generated with context"
     rag_sources:
-      - mem0
       - lessons
     rag_threshold: 0.6
   - name: review

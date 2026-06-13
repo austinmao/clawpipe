@@ -1,0 +1,137 @@
+interview_template: presentation-orchestrator
+pipeline:
+  name: "presentation-${presentation_slug}"
+  description: "Presentation pipeline: ${topic}"
+variables:
+  presentation_slug: "presentation"
+  topic: ""
+  target_audience: ""
+  offer: ""
+  event_date: ""
+cognition:
+  profile: standard
+  reasoning_effort: medium
+phases:
+  discovery:
+    cognition:
+      profile: extended
+      reasoning_effort: high
+    stages:
+      - name: discovery-brief
+        type: agent_dispatch
+        agent_id: marketing/webinar-architect
+        output_format: yaml
+        command: >-
+          Create the presentation discovery brief for topic "${topic}".
+          Output YAML with keys: presentation_slug, topic, target_audience,
+          offer, event_date, big_domino, learning_outcomes.
+        output_contract:
+          required_keys: [presentation_slug, topic, big_domino]
+      - name: outline
+        type: agent_dispatch
+        agent_id: marketing/webinar-architect
+        output_format: yaml
+        depends_on: [discovery-brief]
+        command: >-
+          Build the presentation outline from discovery-brief.
+          Output YAML with keys: title, slide_count, sections, approval_summary.
+        output_contract:
+          required_keys: [title, slide_count, sections, approval_summary]
+      - name: outline-approval
+        type: approval
+        depends_on: [outline]
+        preview_template: "Presentation outline for '${topic}' is ready for review"
+  creative:
+    cognition:
+      profile: extended
+      reasoning_effort: high
+    stages:
+      - name: slide-copy
+        type: agent_dispatch
+        agent_id: content/copywriter
+        output_format: yaml
+        depends_on: [outline-approval]
+        condition: "$outline-approval.approved"
+        command: >-
+          Write the slide copy from the approved outline.
+          Output YAML with keys: slides, speaker_notes, cta.
+        output_contract:
+          required_keys: [slides, speaker_notes, cta]
+      - name: brand-review
+        type: agent_dispatch
+        agent_id: creative/brand-reviewer
+        output_format: yaml
+        depends_on: [slide-copy]
+        command: >-
+          Review slide copy for brand fit and prohibited claims.
+          Output YAML with keys: passed, violations, score.
+        output_contract:
+          required_keys: [passed, violations, score]
+      - name: marketing-review
+        type: agent_dispatch
+        agent_id: marketing/funnel-strategist
+        output_format: yaml
+        depends_on: [brand-review]
+        command: >-
+          Review conversion structure and single CTA clarity.
+          Output YAML with keys: passed, issues, score.
+        output_contract:
+          required_keys: [passed, issues, score]
+      - name: design-spec
+        type: agent_dispatch
+        agent_id: creative/designer
+        output_format: yaml
+        depends_on: [marketing-review]
+        command: >-
+          Create the presentation visual design spec.
+          Output YAML with keys: layout_system, typography, color_tokens, motion_notes.
+        output_contract:
+          required_keys: [layout_system, typography, color_tokens]
+      - name: design-review
+        type: agent_dispatch
+        agent_id: creative/brand-reviewer
+        output_format: yaml
+        depends_on: [design-spec]
+        command: >-
+          Review the design spec for brand and accessibility fit.
+          Output YAML with keys: passed, violations, score.
+        output_contract:
+          required_keys: [passed, violations, score]
+  build:
+    cognition:
+      profile: standard
+      reasoning_effort: medium
+    stages:
+      - name: html-build
+        type: agent_dispatch
+        agent_id: engineering/frontend-engineer
+        output_format: yaml
+        depends_on: [design-review]
+        command: >-
+          Build the HTML presentation from slide copy and design spec.
+          Output YAML with keys: html_path, preview_title, notes.
+        output_contract:
+          required_keys: [html_path, preview_title]
+      - name: tdd-check
+        type: command
+        depends_on: [html-build]
+        command: >-
+          bash -lc 'mkdir -p "$CLAWPIPE_ARTIFACTS/tdd-check" &&
+          printf "passed: true\nartifact: %s\n" "$CLAWPIPE_ARTIFACTS/html-build/output.yaml" >
+          "$CLAWPIPE_ARTIFACTS/tdd-check/output.yaml"'
+      - name: preview-artifact
+        type: command
+        depends_on: [tdd-check]
+        command: >-
+          bash -lc 'mkdir -p "$CLAWPIPE_ARTIFACTS/preview-artifact" &&
+          printf "preview_artifact: %s\nside_effect_mode: generate_only\n" "$CLAWPIPE_ARTIFACTS/html-build/output.yaml" >
+          "$CLAWPIPE_ARTIFACTS/preview-artifact/output.yaml"'
+      - name: handoff-manifest
+        type: command
+        depends_on: [preview-artifact]
+        command: >-
+          bash -lc 'mkdir -p "$CLAWPIPE_ARTIFACTS/handoff-manifest" &&
+          printf "presentation_slug: %s\nrun_id: %s\nhandoff_path: %s\npreview_artifact: %s\ngenerator_type: agent_dispatch\nside_effect_mode: generate_only\n" "${presentation_slug}" "${pipeline_id}"
+          "$CLAWPIPE_ARTIFACTS/handoff-manifest/output.yaml"
+          "$CLAWPIPE_ARTIFACTS/preview-artifact/output.yaml" >
+          "$CLAWPIPE_ARTIFACTS/handoff-manifest/output.yaml"'

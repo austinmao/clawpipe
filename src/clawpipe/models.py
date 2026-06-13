@@ -776,7 +776,7 @@ class StageConfig(BaseModel):
     env: Optional[dict[str, str]] = None
     input_schema: Optional[str] = None
     output_schema: Optional[str] = None
-    output_contract: Optional[str] = None
+    output_contract: Optional[Any] = None
     timeout: Optional[int] = None
     max_retries: Optional[int] = None
     backoff: Optional[BackoffStrategy] = None
@@ -794,6 +794,7 @@ class StageConfig(BaseModel):
     # v0.3.0 fields
     approval_options: Optional[list[ApprovalOption]] = None
     approval_timeout: Optional[str] = None
+    knowledge_approval: Optional[dict[str, Any]] = None
     adversarial_review: Optional[dict[str, Any]] = None
     guardrails: Optional[list[Guardrail]] = None
     # v0.4.0 fields
@@ -819,6 +820,8 @@ class StageConfig(BaseModel):
     thoroughness_min: Optional[ThoroughnessLevel] = None
     # v0.10.0 fields — HTML transform pipeline
     inline_limit: Optional[int] = None  # Override the default inline artifact budget
+    prompt: Optional[str] = None  # Extra task instructions for type=skill stages
+    optional: bool = False  # When True, a failed dependency does not block downstream stages
 
     @model_validator(mode="after")
     def validate_skill_constraints(self) -> "StageConfig":
@@ -1039,6 +1042,7 @@ class Envelope(BaseModel):
     timeout: Optional[str] = None
     default_option: Optional[str] = None
     recommendation: Optional[str] = None
+    knowledge_approval: Optional[dict[str, Any]] = None
     # v0.6.0 — native dispatch fields
     agent_id: Optional[str] = None
     task: Optional[str] = None

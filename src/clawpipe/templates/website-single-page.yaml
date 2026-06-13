@@ -6,19 +6,48 @@ variables:
   target_url: ""
   brand_name: ""
   primary_color: ""
+  tenant_slug: ""
+  tenant_root: ""             # tenant repo root — preflight resolves <tenant_root>/site/DESIGN.md
+  design_system_dir: ""       # design-system asset dir (tokens/CSS); NOT the tenant root
+  artifact_mode: "full"       # full | build-only
+  artifact_type: "page"       # page | email
+  brief_path: ""              # path to pre-computed brief; used when artifact_mode=build-only
+  deploy_target: "vercel"     # vercel | resend | none
+  skip_seo: "false"           # skip seo-optimize pass (emails don't need it)
+  build_phase: "wireframe"    # wireframe | hifi — photo-fill only runs in hifi builds
+  design_intensity: "bold"    # bold | restrained — controls motion + scale in the creative stage
+  strategy_intensity: "balanced"  # aggressive | balanced | restrained — controls copy/CTA urgency in the creative stage (spec-182)
+  archetype: "__default__"  # page archetype (spec-183) — orthogonal to strategy_intensity. One of: long-form-sales | squeeze | book-funnel | webinar-registration | application | home | about | pricing | product-features | case-study | comparison | __default__. Selects framework + length band + CTA rule + required schema @type from scripts/website/archetype_registry.py (lens_for_archetype). Default __default__ = universal spec-182 behaviour.
+  # Shared COPY/STRATEGY guardrails (spec-182, CC3) — referenced as ${copy_guardrails}
+  # from the wireframe + html-build stage prompts (single source; edit ONCE here).
+  # Mirrors bold_guardrails: persuasive + AI-discoverable BY CONSTRUCTION before any audit.
+  copy_guardrails: "Apply the copy/strategy lens library so the page is persuasive and AI-discoverable by construction. Headlines: use a proven formula (outcome / problem / audience / differentiation / proof) and keep every headline to at most 12 words. Hero MUST carry at least one concrete specificity token (a number, %, or $ figure) and exactly ONE dominant action-verb CTA whose label states what happens next (e.g. 'Reserve a Seat', 'Start Your First Lesson') — never a generic 'Get Started'/'Learn More'. Follow the strong CRO narrative section order (hero → social-proof → problem → solution/benefits → how-it-works → testimonials → objection-handling → final CTA), NOT a flat feature list; include at least one objection-handling move (FAQ, comparison-vs-status-quo, or risk-reversal) before the final CTA. Testimonials cite a specific metric or outcome, never vague praise. Inject a valid schema.org ld+json block matching the page type (organization, local-business, article, product, software, or website); pure-splash/coming-soon pages are exempt. strategy_intensity dial: if aggressive, CTAs use high-urgency action verbs and objection-handling copy appears in at least one section; if balanced (default), CTAs are confident but not urgent; if restrained, use softer CTAs with NO urgency language (no 'now', 'today', 'limited', 'hurry', 'claim', 'only', 'last') — the dial is a real parameter, not cosmetic. Copy stays concrete and value-led; name the primary audience and one concrete outcome in the hero subcopy. archetype dial (spec-183): when archetype is set (not __default__), tailor the copy to that page archetype — use its canonical framework (squeeze→PAS single-USP short-form with ONE dominant value CTA and no nav-competing CTAs; long-form-sales→PASTOR long-form proof-stacking with a named/unique mechanism and multiple decision-point CTAs; book-funnel/webinar-registration/application→hook-story-offer; home→AIDA; about/case-study→star-story-solution; pricing→single-USP; comparison/product-features→AIDA), its length band (short/medium/long, read RELATIVE to the inferred awareness stage, never absolute words), and its CTA rule (single/repeated/multiple). Inject the archetype's required schema @type (home→Organization, about→AboutPage, pricing→Product+Offer, case-study→Article, product-features/comparison→Product; funnel + splash/coming-soon archetypes are schema-exempt). Relax the hard-sell CTA requirement for about/application/case-study (these are graded with a relaxed conversion floor — a soft or apply-style CTA is correct). The archetype framework + CTA catalog come from scripts/website/archetype_registry.py (lens_for_archetype / ctas_for_archetype) — never invent a second definition."
+  # Shared creative guardrails — referenced as ${bold_guardrails} from the
+  # wireframe + html-build stage prompts (single source; edit ONCE here).
+  bold_guardrails: "If bold, apply motion-library components (kinetic-hero, narrative-gradient-arc, scroll-reveal-stagger, count-up, parallax, infinite-marquee, magnetic-buttons, scroll-progress-bar) — every component ships a prefers-reduced-motion guard so motion is accessibility-safe; enforce type scale-contrast >= 6.0 (hero/body font-size ratio); include at least one full-bleed treatment; include at least two non-flat sections (gradient, texture, or layered background). Bold guardrails (boldness lives in FORM, never at the cost of mobile or message): hero type MUST use fluid clamp() sizing (e.g. clamp(2.2rem, 8vw, 9rem)) and MUST NOT overflow a 375px viewport — verify with overflow-x check; exactly ONE dominant CTA in the hero (any secondary action is a quiet text link); copy stays concrete and value-led — boldness expresses through scale/color/motion, not hype adjectives; at most ONE ambient motion treatment above the fold. Above-the-fold rule (HARD requirement): the hero headline AND the primary CTA button MUST be fully visible within the first viewport with NO scrolling, at both a 375x667 mobile viewport and a 1280x720 desktop viewport. Constrain the hero to one screen — min-height: 100svh with content vertically centered — and keep the headline to at most 3 lines so the CTA never falls below the fold; a bold headline that pushes the CTA off-screen is a violation. Conversion guardrails (recurring judge findings, spec-176 P1 round 1): the primary CTA label states what happens next (e.g. 'Reserve a Seat', 'Start Your First Lesson', 'Get API Keys') — never a generic 'Get Started'/'Learn More'; place the guarantee or risk-reversal line directly beside the primary CTA (hero and final section), not in a distant section; pair any urgency element with the CTA it applies to; name the primary audience and one concrete outcome in the hero subcopy (who it is for + what they walk away with). If restrained, include zero motion components; use conservative type scale (hero/body ratio < 3.0); maintain calm rhythm; content and structure identical to the bold variant."
 cognition:
   profile: standard
   reasoning_effort: medium
 phases:
   discovery:
+    condition: "artifact_mode == 'full'"
     cognition:
       profile: standard
       reasoning_effort: medium
     stages:
+      - name: design-system-preflight
+        command: "python3 scripts/website/design_system_preflight.py --tenant ${tenant_slug} --tenant-root ${tenant_root}"
+        type: command
+        agent_id: quality/qa-engineer
+        # Stage 0 — fail-closed. Exit 3 halts the pipeline before any work and the
+        # orchestrator surfaces DESIGN_SYSTEM_INCOMPLETE in its channel.
+        output_contract:
+          required_keys: []
       - name: brand-extract
         command: "python3 -m clawpipe run brand-extract --url ${target_url}"
         type: command
         agent_id: creative/brand-designer
+        depends_on: [design-system-preflight]
         output_contract:
           required_keys: [colors, typography, tone]
       - name: competitor-scan
@@ -32,6 +61,7 @@ phases:
         agent_id: quality/qa-engineer
         depends_on: []
   strategy:
+    condition: "artifact_mode == 'full'"
     cognition:
       profile: extended
       reasoning_effort: high
@@ -41,11 +71,24 @@ phases:
         type: command
         agent_id: strategy/seo-geo-strategist
         depends_on: [brand-extract, competitor-scan, content-audit]
+      - name: photo-fill
+        command: "python3 -m clawpipe run photo-fill --manifest-path memory/photo-fill/${tenant_slug}/manifest.json --output-manifest memory/photo-fill/${tenant_slug}/manifest.filled.json --build-phase hifi --tenant-id ${tenant_slug}"
+        type: command
+        agent_id: creative/brand-designer
+        depends_on: [site-architecture]
+        prune_when: "build_phase == 'wireframe'"
+        output_contract:
+          required_keys: [manifest_path, filled_count, degraded_count, cost_spent]
+      - name: design-system-load
+        command: "python3 -m clawpipe run design-system-load"
+        type: command
+        agent_id: creative/brand-designer
+        depends_on: [design-system-preflight]
       - name: design-brief
         command: "python3 -m clawpipe run design-brief"
         type: command
         agent_id: creative/brand-designer
-        depends_on: [brand-extract]
+        depends_on: [brand-extract, design-system-load]
       - name: copy-brief
         command: "python3 -m clawpipe run copy-brief"
         type: command
@@ -59,7 +102,14 @@ phases:
         command: "python3 -m clawpipe run wireframe"
         type: command
         agent_id: creative/brand-designer
-        depends_on: [design-brief]
+        manifest_tier: design   # force Manifest design routing tier (x-manifest-tier)
+        depends_on: [design-brief, photo-fill]
+        env:
+          BRIEF_PATH: "${brief_path}"
+          DESIGN_INTENSITY: "${design_intensity}"
+          STRATEGY_INTENSITY: "${strategy_intensity}"
+          ARCHETYPE: "${archetype}"
+        prompt: "If brief_path is set and non-empty, read it as the design brief input instead of Blueprint output. brief_path is a YAML file with artifact_id, artifact_type, campaign_slug, tenant_slug, topic, target_audience, cta_primary, cta_secondary, and design_notes fields. design_intensity=${design_intensity}. ${bold_guardrails} strategy_intensity=${strategy_intensity}. archetype=${archetype}. ${copy_guardrails}"
       - name: copy-draft
         command: "python3 -m clawpipe run copy-draft"
         type: command
@@ -69,13 +119,20 @@ phases:
         command: "python3 -m clawpipe run html-build"
         type: command
         agent_id: engineering/frontend-engineer
+        manifest_tier: design   # force Manifest design routing tier (x-manifest-tier)
         depends_on: [wireframe, copy-draft]
+        env:
+          ARTIFACT_TYPE: "${artifact_type}"
+          DESIGN_INTENSITY: "${design_intensity}"
+          STRATEGY_INTENSITY: "${strategy_intensity}"
+          ARCHETYPE: "${archetype}"
+        prompt: "artifact_type routing: 'page' → Next.js page component (default); 'email' → React Email template renderer. design_intensity=${design_intensity}. ${bold_guardrails} strategy_intensity=${strategy_intensity}. archetype=${archetype}. ${copy_guardrails}"
       - name: seo-optimize
         command: "python3 -m clawpipe run seo --url ${target_url}"
         type: command
         agent_id: strategy/seo-geo-strategist
         depends_on: [html-build]
-        prune_when: "intent.seo == false"
+        prune_when: "intent.seo == false or skip_seo == 'true'"
   quality:
     cognition:
       profile: standard
@@ -85,6 +142,7 @@ phases:
         command: "python3 -m clawpipe run design-review"
         type: command
         agent_id: quality/qa-engineer
+        manifest_tier: design   # force Manifest design routing tier (x-manifest-tier)
         depends_on: [html-build]
       - name: copy-review
         command: "python3 -m clawpipe run copy-review"
@@ -107,6 +165,9 @@ phases:
         agent_id: engineering/devops-engineer
         depends_on: [brand-compliance]
         prune_when: "intent.deploy == false"
+        env:
+          DEPLOY_TARGET: "${deploy_target}"
+        notes: "deploy_target routing: 'vercel' → existing Vercel deploy (default); 'resend' → register template with Resend API; 'none' → generate only, skip deploy, write artifact path to output.yaml."
       - name: final-qa
         command: "python3 -m clawpipe run final-qa --url ${target_url}"
         type: command

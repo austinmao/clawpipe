@@ -1,0 +1,269 @@
+interview_template: campaign-webinar
+pipeline:
+  name: "campaign-webinar-${campaign_slug}"
+  version: "1.0.0"
+  description: "Webinar campaign pipeline: ${topic}"
+variables:
+  campaign_slug: "campaign"
+  topic: ""
+  tenant_id: ""
+  tenant_slug: "ceremonia"
+  event_date: ""
+  launch_date: ""
+  page_slug: "webinar"
+  include_presentation: "false"
+cognition:
+  profile: standard
+  reasoning_effort: medium
+paths:
+  base: "/tmp/clawpipe-runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"
+  logs: "${base}/logs"
+phases:
+  intake:
+    cognition:
+      profile: simple
+      reasoning_effort: low
+    stages:
+      - name: normalize-intake
+        type: command
+        command: >-
+          bash -lc 'mkdir -p "$CLAWPIPE_ARTIFACTS/normalize-intake" &&
+          case "${include_presentation}" in true|TRUE|1|yes|YES) include=true ;;
+          false|FALSE|0|no|NO|"") include=false ;;
+          *) echo "invalid include_presentation: ${include_presentation}" >&2; exit 2 ;;
+          esac &&
+          printf "campaign_slug: %s\ntopic: %s\ntenant_id: %s\ntenant_slug: %s\ninclude_presentation: %s\nevent_date: %s\nlaunch_date: %s\npage_slug: %s\nside_effect_mode: generate_only\n"
+          "${campaign_slug}" "${topic}" "${tenant_id}" "${tenant_slug}" "$include"
+          "${event_date}" "${launch_date}" "${page_slug}" >
+          "$CLAWPIPE_ARTIFACTS/normalize-intake/output.yaml"'
+
+  intelligence:
+    cognition:
+      profile: extended
+      reasoning_effort: high
+    stages:
+      - name: campaign-dossier
+        type: agent_dispatch
+        agent_id: campaigns/campaign-intelligence
+        skill: campaign-dossier
+        output_format: yaml
+        depends_on: [normalize-intake]
+        command: >-
+          Build campaign intelligence dossier for "${topic}" targeting "${tenant_slug}" audience.
+          Read normalize-intake output for context. Apply campaign-dossier skill.
+          Output: audience_profile, market_positioning, competitor_insights, messaging_angles,
+          proof_points, generator_type=agent_dispatch, side_effect_mode=generate_only.
+        output_contract:
+          required_keys: [audience_profile, market_positioning, messaging_angles, generator_type, side_effect_mode]
+
+      - name: campaign-sequence-plan
+        type: agent_dispatch
+        agent_id: campaigns/campaign-intelligence
+        skill: campaign-sequence-plan
+        output_format: yaml
+        depends_on: [campaign-dossier]
+        command: >-
+          Design the complete artifact sequence plan for "${topic}" campaign.
+          event_date="${event_date}", launch_date="${launch_date}".
+          Read campaign-dossier output. Apply campaign-sequence-plan skill.
+          Output: sequence_type, pages[], emails[], artifact_counts,
+          generator_type=agent_dispatch, side_effect_mode=generate_only.
+        output_contract:
+          required_keys: [sequence_type, pages, emails, artifact_counts, generator_type, side_effect_mode]
+
+      - name: artifact-briefs
+        type: agent_dispatch
+        agent_id: campaigns/campaign-intelligence
+        skill: artifact-briefs
+        output_format: yaml
+        depends_on: [campaign-sequence-plan]
+        command: >-
+          Generate per-artifact creative briefs for all campaign assets.
+          Read campaign-dossier and campaign-sequence-plan outputs.
+          Apply artifact-briefs skill. Write one brief per artifact to
+          $CLAWPIPE_ARTIFACTS/artifact-briefs/{artifact_id}/output.yaml.
+          Write manifest to $CLAWPIPE_ARTIFACTS/artifact-briefs/manifest.yaml.
+          Output: artifacts_written, manifest_path,
+          generator_type=agent_dispatch, side_effect_mode=generate_only.
+        output_contract:
+          required_keys: [artifacts_written, manifest_path, generator_type, side_effect_mode]
+
+  build:
+    parallel: true
+    stages:
+      - name: build-landing
+        type: agent_dispatch
+        agent_id: website/orchestrator
+        output_format: yaml
+        depends_on: [artifact-briefs]
+        command: >-
+          Build campaign landing page in build-only mode.
+          artifact_mode=build-only, artifact_type=page,
+          brief_path=$CLAWPIPE_ARTIFACTS/artifact-briefs/landing/output.yaml,
+          deploy_target=vercel, skip_seo=false,
+          tenant_slug="${tenant_slug}", campaign_slug="${campaign_slug}".
+          Skip Phases 1-2 (Discovery + Architecture). Run Phases 3-6.
+          Output: page_url, artifact_path, generator_type=agent_dispatch, side_effect_mode=generate_only.
+        output_contract:
+          required_keys: [page_url, artifact_path, generator_type, side_effect_mode]
+
+      - name: build-thank-you
+        type: agent_dispatch
+        agent_id: website/orchestrator
+        output_format: yaml
+        depends_on: [artifact-briefs]
+        command: >-
+          Build campaign thank-you page in build-only mode.
+          artifact_mode=build-only, artifact_type=page,
+          brief_path=$CLAWPIPE_ARTIFACTS/artifact-briefs/thank-you/output.yaml,
+          deploy_target=vercel, skip_seo=false,
+          tenant_slug="${tenant_slug}", campaign_slug="${campaign_slug}".
+          Skip Phases 1-2. Run Phases 3-6.
+          Output: page_url, artifact_path, generator_type=agent_dispatch, side_effect_mode=generate_only.
+        output_contract:
+          required_keys: [page_url, artifact_path, generator_type, side_effect_mode]
+
+      - name: build-replay
+        type: agent_dispatch
+        agent_id: website/orchestrator
+        output_format: yaml
+        depends_on: [artifact-briefs]
+        prune_when: "intent.include_presentation == false"
+        command: >-
+          Build campaign replay page in build-only mode.
+          artifact_mode=build-only, artifact_type=page,
+          brief_path=$CLAWPIPE_ARTIFACTS/artifact-briefs/replay/output.yaml,
+          deploy_target=vercel, skip_seo=false,
+          tenant_slug="${tenant_slug}", campaign_slug="${campaign_slug}".
+          Skip Phases 1-2. Run Phases 3-6.
+          Output: page_url, artifact_path, generator_type=agent_dispatch, side_effect_mode=generate_only.
+        output_contract:
+          required_keys: [page_url, artifact_path, generator_type, side_effect_mode]
+
+      - name: build-email-1
+        type: agent_dispatch
+        agent_id: website/orchestrator
+        output_format: yaml
+        depends_on: [artifact-briefs]
+        command: >-
+          Build campaign email 1 (confirmation + hook) in build-only mode.
+          artifact_mode=build-only, artifact_type=email,
+          brief_path=$CLAWPIPE_ARTIFACTS/artifact-briefs/email-1/output.yaml,
+          deploy_target=resend, skip_seo=true,
+          tenant_slug="${tenant_slug}", campaign_slug="${campaign_slug}".
+          Skip Phases 1-2. Run Phases 3-6. Skip Beacon SEO pass.
+          Output: template_id, artifact_path, generator_type=agent_dispatch, side_effect_mode=generate_only.
+        output_contract:
+          required_keys: [template_id, artifact_path, generator_type, side_effect_mode]
+
+      - name: build-email-2
+        type: agent_dispatch
+        agent_id: website/orchestrator
+        output_format: yaml
+        depends_on: [artifact-briefs]
+        command: >-
+          Build campaign email 2 (problem deepens) in build-only mode.
+          artifact_mode=build-only, artifact_type=email,
+          brief_path=$CLAWPIPE_ARTIFACTS/artifact-briefs/email-2/output.yaml,
+          deploy_target=resend, skip_seo=true,
+          tenant_slug="${tenant_slug}", campaign_slug="${campaign_slug}".
+          Skip Phases 1-2. Run Phases 3-6. Skip Beacon SEO pass.
+          Output: template_id, artifact_path, generator_type=agent_dispatch, side_effect_mode=generate_only.
+        output_contract:
+          required_keys: [template_id, artifact_path, generator_type, side_effect_mode]
+
+      - name: build-email-3
+        type: agent_dispatch
+        agent_id: website/orchestrator
+        output_format: yaml
+        depends_on: [artifact-briefs]
+        command: >-
+          Build campaign email 3 (mechanism reveal) in build-only mode.
+          artifact_mode=build-only, artifact_type=email,
+          brief_path=$CLAWPIPE_ARTIFACTS/artifact-briefs/email-3/output.yaml,
+          deploy_target=resend, skip_seo=true,
+          tenant_slug="${tenant_slug}", campaign_slug="${campaign_slug}".
+          Skip Phases 1-2. Run Phases 3-6. Skip Beacon SEO pass.
+          Output: template_id, artifact_path, generator_type=agent_dispatch, side_effect_mode=generate_only.
+        output_contract:
+          required_keys: [template_id, artifact_path, generator_type, side_effect_mode]
+
+      - name: build-email-4
+        type: agent_dispatch
+        agent_id: website/orchestrator
+        output_format: yaml
+        depends_on: [artifact-briefs]
+        command: >-
+          Build campaign email 4 (social proof + FAQ) in build-only mode.
+          artifact_mode=build-only, artifact_type=email,
+          brief_path=$CLAWPIPE_ARTIFACTS/artifact-briefs/email-4/output.yaml,
+          deploy_target=resend, skip_seo=true,
+          tenant_slug="${tenant_slug}", campaign_slug="${campaign_slug}".
+          Skip Phases 1-2. Run Phases 3-6. Skip Beacon SEO pass.
+          Output: template_id, artifact_path, generator_type=agent_dispatch, side_effect_mode=generate_only.
+        output_contract:
+          required_keys: [template_id, artifact_path, generator_type, side_effect_mode]
+
+      - name: build-email-5
+        type: agent_dispatch
+        agent_id: website/orchestrator
+        output_format: yaml
+        depends_on: [artifact-briefs]
+        command: >-
+          Build campaign email 5 (day-of reminder) in build-only mode.
+          artifact_mode=build-only, artifact_type=email,
+          brief_path=$CLAWPIPE_ARTIFACTS/artifact-briefs/email-5/output.yaml,
+          deploy_target=resend, skip_seo=true,
+          tenant_slug="${tenant_slug}", campaign_slug="${campaign_slug}".
+          Skip Phases 1-2. Run Phases 3-6. Skip Beacon SEO pass.
+          Output: template_id, artifact_path, generator_type=agent_dispatch, side_effect_mode=generate_only.
+        output_contract:
+          required_keys: [template_id, artifact_path, generator_type, side_effect_mode]
+
+      - name: presentation-run
+        type: agent_dispatch
+        agent_id: campaigns/presentation-orchestrator
+        output_format: yaml
+        depends_on: [normalize-intake]
+        prune_when: "intent.include_presentation == false"
+        command: >-
+          Run the Presentation Orchestrator for campaign "${campaign_slug}".
+          topic="${topic}", tenant_slug="${tenant_slug}", campaign_slug="${campaign_slug}".
+          Output YAML with keys: presentation_slug, run_id, handoff_path,
+          preview_artifact, generator_type=agent_dispatch, side_effect_mode=generate_only.
+        output_contract:
+          required_keys: [presentation_slug, run_id, handoff_path, preview_artifact]
+
+  approval:
+    cognition:
+      profile: standard
+      reasoning_effort: medium
+    stages:
+      - name: campaign-approval
+        type: approval
+        depends_on:
+          - build-landing
+          - build-thank-you
+          - build-email-1
+          - build-email-2
+          - build-email-3
+          - build-email-4
+          - build-email-5
+        preview_template: >-
+          Campaign '${campaign_slug}' assets ready for generate-only review.
+          Pages: landing, thank-you. Emails: 5-part soap opera sequence.
+
+  review:
+    cognition:
+      profile: simple
+      reasoning_effort: low
+    stages:
+      - name: admin-workbench-ready
+        type: command
+        depends_on: [campaign-approval]
+        condition: "$campaign-approval.approved"
+        command: >-
+          bash -lc 'mkdir -p "$CLAWPIPE_ARTIFACTS/admin-workbench-ready" &&
+          printf "ready: true\nside_effect_mode: generate_only\ncampaign_slug: %s\n" "${campaign_slug}" >
+          "$CLAWPIPE_ARTIFACTS/admin-workbench-ready/output.yaml"'

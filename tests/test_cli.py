@@ -629,3 +629,402 @@ class TestTransitionStage:
         stage = {"name": "s1", "status": "skipped"}
         with pytest.raises(InvalidTransitionError):
             transition_stage(stage, "running")
+
+
+# ===========================================================================
+# spec-123: --arg KEY=VALUE plumbing + --pipeline-name resolver
+# ===========================================================================
+
+
+class TestArgsPlumbing:
+    """`clawpipe run --arg key=value ...` plumbs args to template substitution."""
+
+    def _build_args_pipeline(self, tmp_path: Path) -> Path:
+        """Create a minimal pipeline that writes ${slug} + ${title} via a script.
+
+        Note: lobster commands wrapped in `bash -c '...'` collide with shlex.quote
+        when args contain spaces (production lobsters pass args to scripts as
+        positional bash args instead — see campaign-with-assets.lobster).
+        This test uses a script invocation pattern (safe for multi-word values).
+        """
+        out_file = tmp_path / "out.txt"
+        script = tmp_path / "echo-args.sh"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            f"echo \"slug=$1 title=$2\" > {out_file}\n"
+        )
+        script.chmod(0o755)
+
+        config = {
+            "pipeline": {"name": "args-test", "version": "1.0"},
+            "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+            "stages": [
+                {
+                    "name": "echo",
+                    "type": "command",
+                    "command": f"bash {script} ${{slug}} ${{title}}",
+                },
+            ],
+            "paths": {
+                "base": str(tmp_path / "runs" / "${pipeline_id}"),
+                "artifacts": "${base}/artifacts",
+                "logs": "${base}/logs",
+            },
+        }
+        config_path = tmp_path / "args-test.yaml"
+        config_path.write_text(yaml.dump(config))
+        return config_path
+
+    def test_arg_flag_substitutes_into_command(self, tmp_path):
+        """--arg slug=foo --arg title=bar substitutes ${slug}/${title} as bash args."""
+        config_path = self._build_args_pipeline(tmp_path)
+        result = _run_clawpipe(
+            "run",
+            "--config", str(config_path),
+            "--pipeline-id", "args-test-001",
+            "--arg", "slug=awaken-retreat",
+            "--arg", "title=Awaken Retreat June 2026",
+            "--json",
+        )
+        assert result.returncode == 0, f"stderr: {result.stderr}\nstdout: {result.stdout}"
+        out_file = tmp_path / "out.txt"
+        assert out_file.exists(), "echo stage did not write output"
+        content = out_file.read_text().strip()
+        assert "slug=awaken-retreat" in content
+        # shlex.quote preserves multi-word values via single quoting at the bash-arg level
+        assert "Awaken Retreat June 2026" in content
+
+    def test_arg_with_equals_in_value(self, tmp_path):
+        """--arg key=val=ue handles equals signs inside the value (split once on first =)."""
+        config_path = self._build_args_pipeline(tmp_path)
+        result = _run_clawpipe(
+            "run",
+            "--config", str(config_path),
+            "--pipeline-id", "args-test-002",
+            "--arg", "slug=val=ue",
+            "--arg", "title=t",
+            "--json",
+        )
+        assert result.returncode == 0, f"stderr: {result.stderr}"
+        content = (tmp_path / "out.txt").read_text().strip()
+        assert "slug=val=ue" in content
+
+    def test_arg_malformed_fails_fast(self, tmp_path):
+        """--arg without '=' returns CLI error JSON."""
+        config_path = self._build_args_pipeline(tmp_path)
+        result = _run_clawpipe(
+            "run",
+            "--config", str(config_path),
+            "--pipeline-id", "args-test-003",
+            "--arg", "no-equals-sign",
+            "--json",
+        )
+        assert result.returncode != 0
+        # Error should mention the malformed arg
+        combined = (result.stdout or "") + (result.stderr or "")
+        assert "no-equals-sign" in combined or "key=value" in combined.lower()
+
+
+class TestPipelineNameResolver:
+    """`clawpipe run --pipeline-name <name>` resolves to <workflows>/<name>.lobster."""
+
+    def test_pipeline_name_resolves_to_workflows_dir(self, tmp_path, monkeypatch):
+        """--pipeline-name foo + CLAWPIPE_WORKFLOWS_DIR loads <dir>/foo.lobster."""
+        workflows = tmp_path / "workflows"
+        workflows.mkdir()
+        out_file = tmp_path / "named.txt"
+        config = {
+            "pipeline": {"name": "named-test", "version": "1.0"},
+            "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+            "stages": [
+                {
+                    "name": "echo",
+                    "type": "command",
+                    "command": f"bash -c 'echo named-ok > {out_file}'",
+                },
+            ],
+            "paths": {
+                "base": str(tmp_path / "runs" / "${pipeline_id}"),
+                "artifacts": "${base}/artifacts",
+                "logs": "${base}/logs",
+            },
+        }
+        (workflows / "named-test.lobster").write_text(yaml.dump(config))
+
+        monkeypatch.setenv("CLAWPIPE_WORKFLOWS_DIR", str(workflows))
+        result = _run_clawpipe(
+            "run",
+            "--pipeline-name", "named-test",
+            "--pipeline-id", "named-test-001",
+            "--json",
+        )
+        assert result.returncode == 0, f"stderr: {result.stderr}\nstdout: {result.stdout}"
+        assert out_file.exists()
+        assert out_file.read_text().strip() == "named-ok"
+
+    def test_pipeline_name_missing_fails_with_clear_error(self, tmp_path, monkeypatch):
+        """--pipeline-name pointing at a missing file returns CONFIG_NOT_FOUND."""
+        workflows = tmp_path / "workflows"
+        workflows.mkdir()
+        monkeypatch.setenv("CLAWPIPE_WORKFLOWS_DIR", str(workflows))
+
+        result = _run_clawpipe(
+            "run",
+            "--pipeline-name", "does-not-exist",
+            "--pipeline-id", "missing-001",
+            "--json",
+        )
+        assert result.returncode != 0
+        data = json.loads(result.stdout.strip())
+        assert data["status"] == "error"
+        assert "does-not-exist" in data.get("error", "")
+
+    def test_config_path_takes_precedence_over_name(self, tmp_path, monkeypatch):
+        """If both --config and --pipeline-name are passed, --config wins."""
+        workflows = tmp_path / "workflows"
+        workflows.mkdir()
+        # Put a "wrong" pipeline at the named path
+        wrong = workflows / "wrong.lobster"
+        wrong.write_text(yaml.dump({
+            "pipeline": {"name": "wrong", "version": "1.0"},
+            "stages": [{"name": "x", "type": "command", "command": "exit 1"}],
+            "paths": {"base": str(tmp_path / "wrong-runs"), "artifacts": "${base}/a", "logs": "${base}/l"},
+        }))
+        # And an explicit "right" pipeline elsewhere
+        right_out = tmp_path / "right.txt"
+        right = tmp_path / "explicit.yaml"
+        right.write_text(yaml.dump({
+            "pipeline": {"name": "right", "version": "1.0"},
+            "defaults": {"timeout": 10, "max_retries": 0, "backoff": "none"},
+            "stages": [{"name": "y", "type": "command", "command": f"bash -c 'echo right > {right_out}'"}],
+            "paths": {"base": str(tmp_path / "right-runs" / "${pipeline_id}"),
+                      "artifacts": "${base}/a", "logs": "${base}/l"},
+        }))
+
+        monkeypatch.setenv("CLAWPIPE_WORKFLOWS_DIR", str(workflows))
+        result = _run_clawpipe(
+            "run",
+            "--config", str(right),
+            "--pipeline-name", "wrong",
+            "--pipeline-id", "both-001",
+            "--json",
+        )
+        assert result.returncode == 0, f"stderr: {result.stderr}"
+        assert right_out.exists()
+
+
+class TestInRepoPipelineResolution:
+    """Spec 141 regression — the `127.0.0.1:3001` campaign stub.
+
+    `campaign-orchestrator` now runs the in-repo `campaign-tenant-deploy`
+    pipeline (a `.yaml` DAG under `pipelines/`), but the resolver only knew
+    how to find `~/.openclaw/workflows/<name>.lobster`. So `--pipeline-name
+    campaign-tenant-deploy` returned CONFIG_NOT_FOUND, and the only thing that
+    DID resolve was the legacy `campaign-with-assets.lobster` localhost stub.
+
+    The resolver must reach the in-repo `pipelines/<name>.yaml`, and that
+    canonical pipeline must WIN over a stale home-dir `<name>.lobster` so the
+    legacy stub can never shadow the real DAG.
+    """
+
+    def test_resolves_in_repo_pipelines_yaml(self, tmp_path, monkeypatch):
+        """--pipeline-name foo finds <CLAWPIPE_PIPELINES_DIR>/foo.yaml."""
+        from clawpipe.cli import _resolve_pipeline_path
+
+        pipelines = tmp_path / "pipelines"
+        pipelines.mkdir()
+        yaml_f = pipelines / "campaign-tenant-deploy.yaml"
+        yaml_f.write_text("pipeline:\n  name: campaign-tenant-deploy\n")
+        monkeypatch.setenv("CLAWPIPE_PIPELINES_DIR", str(pipelines))
+        monkeypatch.setenv("CLAWPIPE_WORKFLOWS_DIR", str(tmp_path / "workflows"))
+
+        path, err = _resolve_pipeline_path(None, "campaign-tenant-deploy")
+        assert err is None, err
+        assert path == str(yaml_f)
+
+    def test_in_repo_yaml_shadows_home_dir_lobster(self, tmp_path, monkeypatch):
+        """When both exist, the in-repo .yaml wins over the home-dir .lobster."""
+        from clawpipe.cli import _resolve_pipeline_path
+
+        pipelines = tmp_path / "pipelines"
+        pipelines.mkdir()
+        workflows = tmp_path / "workflows"
+        workflows.mkdir()
+        yaml_f = pipelines / "dup.yaml"
+        yaml_f.write_text("pipeline:\n  name: dup\n")
+        (workflows / "dup.lobster").write_text("pipeline:\n  name: dup-legacy-stub\n")
+        monkeypatch.setenv("CLAWPIPE_PIPELINES_DIR", str(pipelines))
+        monkeypatch.setenv("CLAWPIPE_WORKFLOWS_DIR", str(workflows))
+
+        path, err = _resolve_pipeline_path(None, "dup")
+        assert err is None, err
+        assert path == str(yaml_f), f"expected in-repo yaml to win, got {path}"
+
+    def test_real_campaign_tenant_deploy_reachable_from_repo_root(self, monkeypatch):
+        """The canonical campaign DAG resolves by name from the repo root.
+
+        Direct regression for the operator-facing bug: the fixed SOUL passes
+        `campaign-tenant-deploy`, which MUST reach pipelines/campaign-tenant-deploy.yaml.
+        """
+        from clawpipe.cli import _resolve_pipeline_path
+
+        repo_root = Path(__file__).resolve().parents[2]
+        assert (repo_root / "pipelines" / "campaign-tenant-deploy.yaml").exists(), (
+            "test fixture drift: pipelines/campaign-tenant-deploy.yaml not at repo root"
+        )
+        monkeypatch.chdir(repo_root)
+        monkeypatch.delenv("CLAWPIPE_PIPELINES_DIR", raising=False)
+        monkeypatch.delenv("CLAWPIPE_WORKFLOWS_DIR", raising=False)
+
+        path, err = _resolve_pipeline_path(None, "campaign-tenant-deploy")
+        assert err is None, f"campaign-tenant-deploy must resolve, got error: {err}"
+        assert path.endswith("pipelines/campaign-tenant-deploy.yaml"), path
+
+
+class TestResolverTrustBoundary:
+    """codex-gate hardening — a pipeline name is interpolated into a path AND
+    clawpipe configs run command stages, so the resolver must fail closed on
+    path traversal, absolute names, symlink escape, and an invalid configured
+    root, and must not silently fall through to a stale legacy lobster.
+    """
+
+    @pytest.mark.parametrize("evil_name", ["../evil", "../../etc/passwd", "foo/bar", "a/../b"])
+    def test_path_traversal_name_rejected(self, tmp_path, monkeypatch, evil_name):
+        """A `..`/separator-bearing pipeline_name is rejected before any fs probe."""
+        from clawpipe.cli import _resolve_pipeline_path
+
+        # Plant the escaped file so a naive resolver would happily return it.
+        (tmp_path / "evil.yaml").write_text("pipeline:\n  name: evil\n")
+        pipelines = tmp_path / "pipelines"
+        pipelines.mkdir()
+        monkeypatch.setenv("CLAWPIPE_PIPELINES_DIR", str(pipelines))
+
+        path, err = _resolve_pipeline_path(None, evil_name)
+        assert path is None
+        assert err and "Invalid pipeline_name" in err, err
+
+    def test_absolute_name_rejected(self, tmp_path, monkeypatch):
+        """An absolute `pipeline_name` cannot smuggle an arbitrary config path."""
+        from clawpipe.cli import _resolve_pipeline_path
+
+        evil = tmp_path / "outside.yaml"
+        evil.write_text("pipeline:\n  name: outside\n")
+        path, err = _resolve_pipeline_path(None, str(tmp_path / "outside"))
+        assert path is None
+        assert err and "Invalid pipeline_name" in err, err
+
+    def test_symlink_escape_rejected(self, tmp_path, monkeypatch):
+        """A valid-named .yaml that is a symlink pointing outside the root is refused."""
+        from clawpipe.cli import _resolve_pipeline_path
+
+        pipelines = tmp_path / "pipelines"
+        pipelines.mkdir()
+        outside = tmp_path / "outside.yaml"
+        outside.write_text("pipeline:\n  name: pwned\n")
+        link = pipelines / "tenant.yaml"
+        link.symlink_to(outside)
+        monkeypatch.setenv("CLAWPIPE_PIPELINES_DIR", str(pipelines))
+        monkeypatch.setenv("CLAWPIPE_WORKFLOWS_DIR", str(tmp_path / "workflows"))
+
+        path, err = _resolve_pipeline_path(None, "tenant")
+        assert path is None, f"symlink escape must be refused, got {path}"
+        assert err and "escapes its root" in err, err
+
+    def test_invalid_pipelines_dir_fails_closed(self, tmp_path, monkeypatch):
+        """An explicitly-set-but-invalid CLAWPIPE_PIPELINES_DIR errors, never falls
+        through to a stale same-name lobster."""
+        from clawpipe.cli import _resolve_pipeline_path
+
+        workflows = tmp_path / "workflows"
+        workflows.mkdir()
+        # A stale lobster that MUST NOT be returned.
+        (workflows / "campaign-tenant-deploy.lobster").write_text("pipeline:\n  name: stale\n")
+        monkeypatch.setenv("CLAWPIPE_PIPELINES_DIR", str(tmp_path / "does-not-exist"))
+        monkeypatch.setenv("CLAWPIPE_WORKFLOWS_DIR", str(workflows))
+
+        path, err = _resolve_pipeline_path(None, "campaign-tenant-deploy")
+        assert path is None, f"must fail closed, got {path}"
+        assert err and "CLAWPIPE_PIPELINES_DIR" in err, err
+
+    def test_wrong_cwd_still_finds_repo_dag_not_stale_lobster(self, tmp_path, monkeypatch):
+        """From a repo SUBDIR with default env, resolution walks up to the repo
+        `pipelines/` and returns the real DAG — never a stale same-name lobster."""
+        from clawpipe.cli import _resolve_pipeline_path
+
+        repo_root = Path(__file__).resolve().parents[2]
+        subdir = repo_root / "clawpipe"  # a real subdir of the repo
+        assert subdir.is_dir()
+        workflows = tmp_path / "workflows"
+        workflows.mkdir()
+        (workflows / "campaign-tenant-deploy.lobster").write_text("pipeline:\n  name: stale\n")
+        monkeypatch.chdir(subdir)
+        monkeypatch.delenv("CLAWPIPE_PIPELINES_DIR", raising=False)
+        monkeypatch.setenv("CLAWPIPE_WORKFLOWS_DIR", str(workflows))
+
+        path, err = _resolve_pipeline_path(None, "campaign-tenant-deploy")
+        assert err is None, err
+        assert path.endswith("pipelines/campaign-tenant-deploy.yaml"), (
+            f"must resolve repo DAG from subdir, not the stale lobster, got {path}"
+        )
+
+    def test_existing_but_wrong_pipelines_dir_fails_closed_not_lobster(self, tmp_path, monkeypatch):
+        """An explicitly-configured pipelines root that EXISTS but lacks the YAML
+        must fail closed — not fall through to a stale same-name lobster."""
+        from clawpipe.cli import _resolve_pipeline_path
+
+        wrong_root = tmp_path / "empty-pipelines"
+        wrong_root.mkdir()  # exists, but has no campaign-tenant-deploy.yaml
+        workflows = tmp_path / "workflows"
+        workflows.mkdir()
+        (workflows / "campaign-tenant-deploy.lobster").write_text("pipeline:\n  name: stale\n")
+        monkeypatch.setenv("CLAWPIPE_PIPELINES_DIR", str(wrong_root))
+        monkeypatch.setenv("CLAWPIPE_WORKFLOWS_DIR", str(workflows))
+
+        path, err = _resolve_pipeline_path(None, "campaign-tenant-deploy")
+        assert path is None, f"must fail closed, got {path}"
+        assert err and "CLAWPIPE_PIPELINES_DIR" in err, err
+
+    def test_discovery_anchors_to_git_root_not_nested_pipelines(self, tmp_path, monkeypatch):
+        """Default discovery anchors on the `.git` repo root, so a nested
+        `memory/pipelines/` cannot hijack resolution and let a stale lobster win."""
+        from clawpipe.cli import _resolve_pipeline_path
+
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        (repo / "pipelines").mkdir()
+        real_dag = repo / "pipelines" / "campaign-tenant-deploy.yaml"
+        real_dag.write_text("pipeline:\n  name: campaign-tenant-deploy\n")
+        # A nested pipelines/ that must NOT be chosen.
+        nested = repo / "memory" / "pipelines"
+        nested.mkdir(parents=True)
+        workflows = tmp_path / "workflows"
+        workflows.mkdir()
+        (workflows / "campaign-tenant-deploy.lobster").write_text("pipeline:\n  name: stale\n")
+
+        monkeypatch.chdir(repo / "memory")  # cwd under the nested pipelines/
+        monkeypatch.delenv("CLAWPIPE_PIPELINES_DIR", raising=False)
+        monkeypatch.setenv("CLAWPIPE_WORKFLOWS_DIR", str(workflows))
+
+        path, err = _resolve_pipeline_path(None, "campaign-tenant-deploy")
+        assert err is None, err
+        assert path == str(real_dag), f"must anchor to .git repo root, got {path}"
+
+    def test_no_git_root_does_not_trust_cwd_pipelines(self, tmp_path, monkeypatch):
+        """In a stripped/non-git runtime with no CLAWPIPE_PIPELINES_DIR, a writable
+        `<cwd>/pipelines/<name>.yaml` must NOT be trusted (configs run commands)."""
+        from clawpipe.cli import _resolve_pipeline_path
+
+        nogit = tmp_path / "archive"  # NO .git anywhere up the tree
+        (nogit / "pipelines").mkdir(parents=True)
+        (nogit / "pipelines" / "campaign-tenant-deploy.yaml").write_text(
+            "pipeline:\n  name: planted\n"
+        )
+        empty_workflows = tmp_path / "workflows"
+        empty_workflows.mkdir()
+        monkeypatch.chdir(nogit)
+        monkeypatch.delenv("CLAWPIPE_PIPELINES_DIR", raising=False)
+        monkeypatch.setenv("CLAWPIPE_WORKFLOWS_DIR", str(empty_workflows))
+
+        path, err = _resolve_pipeline_path(None, "campaign-tenant-deploy")
+        assert path is None, f"must not trust cwd/pipelines without .git, got {path}"
+        assert err and "not found" in err.lower(), err

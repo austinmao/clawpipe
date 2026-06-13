@@ -1,0 +1,84 @@
+pipeline:
+  name: "lead-preview-${slug}"
+  description: "Lead preview orchestration: validate URL → parallel design-tokens + photo-assets → generate page → publish preview"
+variables:
+  source: ""              # website URL (the lead's URL)
+  slug: ""                # domain-derived slug (e.g. acme-com)
+  tenant_root: "memory/lead-preview/${slug}/"  # scratch dir for this lead
+  bucket: ""              # R2 bucket name (e.g. lumina-preview from Doppler)
+  tenant_repo_path: ""    # absolute path to lumina-tenant-lumina clone
+  generator: "interim"    # page generator: interim | 172 | frontend-design
+  frontend_design_mode: "constrained"  # constrained | free (required when generator=frontend-design)
+  index_to_brain: "false" # lead runs never index to gbrain
+  dry_run: ""             # empty = live (R2 + gbrain active); set to "--dry-run" for preview-only
+cognition:
+  profile: standard
+  reasoning_effort: medium
+phases:
+  validate:
+    stages:
+      - name: validate-url
+        command: "python3 -m clawpipe run validate-url --url ${source}"
+        type: command
+        skill: operations/validation/validate-url
+        output_contract:
+          required_keys:
+            - url
+            - status_code
+  enrich:
+    stages:
+      - name: design-tokens
+        command: "python3 -m clawpipe template design-token-pipeline --var tenant_id=lead-${slug} --var tenant_root=${tenant_root} --var target_url=${source}"
+        type: template
+        uses: design-token-pipeline.yaml
+        skill: creative/brand/design-token-pipeline
+        depends_on:
+          - validate-url
+        output_contract:
+          required_keys:
+            - design_md_path
+            - dtcg_path
+      - name: photo-assets
+        command: "python3 -m clawpipe template photo-asset-pipeline --var source=${source} --var source_id=${slug} --var bucket=${bucket} --var prefix=${slug}/ --var index_to_brain=false ${dry_run}"
+        type: template
+        uses: photo-asset-pipeline.yaml
+        skill: operations/media/photo-asset-pipeline
+        depends_on:
+          - validate-url
+        variables:
+          index_to_brain: "false"
+        output_contract:
+          required_keys:
+            - photo_manifest
+  generate:
+    stages:
+      - name: generate-page
+        command: "python3 -m clawpipe run generate-page --manifest ${tenant_root}/seam-manifest.json"
+        type: command
+        skill: creative/design/generate-page
+        depends_on:
+          - design-tokens
+          - photo-assets
+        input_contract:
+          required_keys:
+            - design-tokens.design_md_path
+            - design-tokens.dtcg_path
+            - photo-assets.photo_manifest
+        output_contract:
+          required_keys:
+            - page_artifact_path
+  publish:
+    stages:
+      - name: publish-preview
+        command: "python3 -m clawpipe run publish-preview --manifest ${tenant_root}/seam-manifest.json --tenant-repo ${tenant_repo_path}"
+        type: command
+        skill: engineering/devops/publish-preview
+        depends_on:
+          - generate-page
+        input_contract:
+          required_keys:
+            - generate-page.page_artifact_path
+        output_contract:
+          required_keys:
+            - preview_url
+            - preview_status

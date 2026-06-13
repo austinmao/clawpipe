@@ -289,6 +289,77 @@ def verify_output_format(content: str, expected_format: str) -> list[str]:
     return [f"output_format={expected_format}: unknown format"]
 
 
+def validate_wireframe_output(wireframe: dict) -> None:
+    """Validate a wireframe output dict against the spec-172 contract.
+
+    Rules enforced (read-only; input is never mutated):
+    1. Exactly one section with cta_weight == "primary".
+    2. At least 2 sections with layout_type != "flat".
+    3. scale_contrast >= 4.0.
+    4. Every section_name in layout_architecture is present in funnel_map.
+
+    Args:
+        wireframe: Wireframe output dict with keys:
+            - layout_architecture: list of section dicts
+            - scale_contrast: float
+            - funnel_map: dict mapping section_name -> funnel entry
+
+    Raises:
+        ContractViolation: If any rule is violated. The message lists all
+            violations found so callers get the full picture at once.
+    """
+    layout_architecture: list[dict] = wireframe.get("layout_architecture", [])
+    scale_contrast: float = wireframe.get("scale_contrast", 0.0)
+    funnel_map: dict = wireframe.get("funnel_map", {})
+
+    violations: list[str] = []
+
+    # Rule 1 — exactly one primary CTA
+    primary_count = sum(
+        1 for s in layout_architecture if s.get("cta_weight") == "primary"
+    )
+    if primary_count != 1:
+        violations.append(
+            f"cta_weight: expected exactly 1 section with cta_weight='primary', "
+            f"found {primary_count}"
+        )
+
+    # Rule 2 — at least 2 non-flat sections
+    non_flat_count = sum(
+        1 for s in layout_architecture if s.get("layout_type") != "flat"
+    )
+    if non_flat_count < 2:
+        violations.append(
+            f"layout_type: expected >= 2 non-flat sections, found {non_flat_count}"
+        )
+
+    # Rule 3 — scale_contrast >= 4.0
+    if float(scale_contrast) < 4.0:
+        violations.append(
+            f"scale_contrast: expected >= 4.0, got {scale_contrast}"
+        )
+
+    # Rule 4 — every section_name present in funnel_map
+    funnel_keys = set(funnel_map.keys())
+    unmapped = [
+        s["section_name"]
+        for s in layout_architecture
+        if s.get("section_name") not in funnel_keys
+    ]
+    if unmapped:
+        violations.append(
+            f"funnel_map: section(s) missing from funnel_map: {unmapped}"
+        )
+
+    if violations:
+        raise ContractViolation(
+            f"{len(violations)} wireframe contract violation(s):\n"
+            + "\n".join(f"  - {v}" for v in violations),
+            assertion_type="wireframe_output",
+            path="",
+        )
+
+
 def verify_required_keys(content: str, required_keys: list[str]) -> list[str]:
     """Verify YAML content contains all required keys.
 

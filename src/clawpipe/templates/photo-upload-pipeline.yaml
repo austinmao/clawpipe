@@ -1,0 +1,92 @@
+pipeline:
+  name: "photo-upload-${source_id}"
+  description: "spec-179 upload wedge: vision-tag → register-r2 → gbrain index (bytes already in R2)"
+variables:
+  input: ""             # path to batch-input.json manifest (gateway worker materializes from DB rows)
+  source_id: ""         # tenant slug; runtime input, no tenant default (FR-013)
+  bucket: ""            # R2 public bucket; runtime input
+  prefix: ""            # per-tenant key prefix; runtime input
+  batch_id: ""          # set for web-triggered batch runs; "" for ad-hoc CLI runs
+  backend: "manifest"   # tagging backend: manifest | fake
+  dry_run: "--dry-run"  # CLI-safe default; web batch runs MUST pass "" (asserted below)
+  index_to_brain: "true"
+cognition:
+  profile: standard
+  reasoning_effort: medium
+phases:
+  guard:
+    stages:
+      # DX #10 / Issue #5: a batch run with safe-mode defaults silently skips
+      # landing — fail LOUDLY instead of documenting the footgun.
+      - name: assert-live-flags
+        # Values arrive as positional argv, NOT interpolated into Python string
+        # literals. clawpipe substitutes every ${var} via shlex.quote (runner.py),
+        # which is correct shell-arg quoting but WRONG inside a Python literal — an
+        # empty dry_run rendered as '' collided with the template's own quotes to
+        # produce ''''  → SyntaxError, so the guard crashed on every LIVE batch
+        # (dry_run="") and no stage ever ran. Reading sys.argv keeps shlex.quote in
+        # its correct context (an empty arg stays an empty string). Surfaced by the
+        # spec-179 live staging e2e on 2026-06-12.
+        command: >-
+          python3 -c "import json,sys;
+          batch_id, dry_run, itb = sys.argv[1], sys.argv[2], sys.argv[3];
+          ok = (not batch_id) or (dry_run=='' and itb=='true');
+          print(json.dumps({'live_ok': bool(ok), 'batch_id': batch_id}));
+          sys.exit(0 if ok else 1)" ${batch_id} ${dry_run} ${index_to_brain}
+        type: command
+        output_contract:
+          required_keys:
+            - live_ok
+  describe:
+    stages:
+      - name: vision-tag
+        command: "python3 -m clawpipe run vision-tag --input ${input} --source-id ${source_id} --bucket ${bucket} --prefix ${prefix} --backend ${backend} --run-dir ${run_artifacts}"
+        type: command
+        depends_on:
+          - assert-live-flags
+        output_contract:
+          required_keys:
+            - tagged
+            - failed
+            - count
+  register:
+    stages:
+      - name: register-r2
+        # Reads vision-tag's output by DETERMINISTIC path, not a ${vision-tag.tagged_path}
+        # cross-stage reference: the clawpipe command runner only substitutes
+        # pipeline args/paths/${pipeline_id} (see runner._resolve_runtime_command), NOT
+        # prior-stage output keys — so ${vision-tag.tagged_path} was passed LITERALLY and
+        # register-r2 died with "tagged input not found: ${vision-tag.tagged_path}",
+        # leaving index unrun (codex-gate). vision-tag writes ${run-dir}/vision-tagged.json
+        # and gets --run-dir ${run_artifacts}, so the file is always at
+        # ${run_artifacts}/vision-tagged.json — which the runner DOES resolve. depends_on
+        # still enforces vision-tag → register-r2 ordering.
+        command: "python3 -m clawpipe run register-r2 --tagged ${run_artifacts}/vision-tagged.json --input ${input} --source-id ${source_id} --bucket ${bucket} --prefix ${prefix} --run-dir ${run_artifacts}"
+        type: command
+        depends_on:
+          - vision-tag
+        output_contract:
+          required_keys:
+            - metadata_path
+            - registered
+  index:
+    stages:
+      - name: photo-gbrain-index
+        # Same deterministic-path rule as register-r2 above: register-r2 writes
+        # ${run-dir}/photo-metadata.json with --run-dir ${run_artifacts}, so the file is
+        # at ${run_artifacts}/photo-metadata.json. ${register-r2.metadata_path} would NOT
+        # be substituted by the runner and would be passed literally (codex-gate).
+        command: "python3 -m clawpipe run photo-gbrain-index --metadata ${run_artifacts}/photo-metadata.json --source-id ${source_id} --out ${run_artifacts}/photo-asset-pages ${dry_run}"
+        type: command
+        skill: operations/media/photo-gbrain-index
+        prune_when: "intent.index_to_brain == false"
+        depends_on:
+          - register-r2
+        output_contract:
+          required_keys:
+            - pages_out
+            - page_count
+            - degraded
+            - created_count
+            - updated_count
+            - skipped_count

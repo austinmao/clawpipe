@@ -1,0 +1,88 @@
+pipeline:
+  name: "photo-assets-${source_id}"
+  description: "Photo asset pipeline: extract → semantic-tag → R2 upload → gbrain index"
+variables:
+  source: ""        # website URL to extract photos from
+  source_id: ""     # required by gbrain-index stage; runtime input, no tenant default
+  bucket: ""        # R2 bucket; runtime input (FR-013: no tenant literal)
+  prefix: ""        # R2 key prefix; runtime input
+  dry_run: "--dry-run"  # default-safe: R2 + gbrain preview only (SC-006); set to "" for live run
+  index_to_brain: "true"  # lead runs pass "false" — severs photo-gbrain-index stage cleanly
+cognition:
+  profile: standard
+  reasoning_effort: medium
+phases:
+  acquire:
+    stages:
+      - name: photo-extract
+        # Stages chain via DETERMINISTIC ${run_artifacts}/<path> targets, NOT
+        # ${stage.output_key} cross-refs: the clawpipe command runner
+        # (runner._resolve_runtime_command) substitutes ONLY ${pipeline_id},
+        # ${run_artifacts}, and pipeline vars/args — a ${photo-extract.image_dir}
+        # ref is passed to the shell LITERALLY and the stage operates on a path
+        # named "${photo-extract.image_dir}" (silent empty output). Same bug class
+        # spec-179 fixed in photo-upload-pipeline.yaml; ${run_dir} was also never
+        # injected (only ${run_artifacts} is) so it too was left literal.
+        # photo-extract writes images to <out-dir>/image-library, so image_dir is
+        # always ${run_artifacts}/extract/image-library for downstream stages.
+        command: "python3 -m clawpipe run photo-extract --url ${source} --out-dir ${run_artifacts}/extract"
+        type: command
+        skill: operations/media/photo-extract
+        output_contract:
+          required_keys:
+            - image_dir
+            - manifest_path
+            - image_count
+            - degraded
+            - selections
+  enrich:
+    stages:
+      - name: photo-semantic-tag
+        # input-dir = photo-extract's image-library (see acquire phase note);
+        # writes metadata to the shared ${run_artifacts}/photo_metadata.json that
+        # r2-upload mutates in place and gbrain-index reads.
+        command: "python3 -m clawpipe run photo-semantic-tag --input-dir ${run_artifacts}/extract/image-library --output ${run_artifacts}/photo_metadata.json --rename"
+        type: command
+        skill: operations/media/photo-semantic-tag
+        depends_on:
+          - photo-extract
+        output_contract:
+          required_keys:
+            - metadata_path
+            - tagged_count
+            - degraded
+            - clip_used
+            - model_used
+  publish:
+    stages:
+      - name: photo-r2-upload
+        # Reads the same image-library + photo_metadata.json by deterministic path;
+        # photo-r2-upload enriches that metadata file IN PLACE and re-emits the
+        # same metadata_path, so gbrain-index reads ${run_artifacts}/photo_metadata.json.
+        command: "python3 -m clawpipe run photo-r2-upload --source ${run_artifacts}/extract/image-library --metadata ${run_artifacts}/photo_metadata.json --bucket ${bucket} --prefix ${prefix} ${dry_run}"
+        type: command
+        skill: operations/media/photo-r2-upload
+        depends_on:
+          - photo-semantic-tag
+        output_contract:
+          required_keys:
+            - metadata_path
+            - uploaded_count
+            - degraded
+            - skipped_count
+            - model_used
+      - name: photo-gbrain-index
+        command: "python3 -m clawpipe run photo-gbrain-index --metadata ${run_artifacts}/photo_metadata.json --source-id ${source_id} --out ${run_artifacts}/photo-asset-pages ${dry_run}"
+        type: command
+        skill: operations/media/photo-gbrain-index
+        prune_when: "intent.index_to_brain == false"
+        depends_on:
+          - photo-r2-upload
+        output_contract:
+          required_keys:
+            - pages_out
+            - page_count
+            - degraded
+            - created_count
+            - updated_count
+            - skipped_count

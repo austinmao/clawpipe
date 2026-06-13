@@ -1,6 +1,7 @@
 import json
 
 import pytest
+import yaml
 
 from clawpipe.contracts import (
     extract_meaningful_content,
@@ -8,7 +9,44 @@ from clawpipe.contracts import (
     verify_output_format,
     verify_required_keys,
 )
+from clawpipe.config import load_config
 from clawpipe.models import OutputContractInline
+
+
+class TestInlineContractPreserved:
+    """codex-gate H3: an inline output_contract dict must survive load_config.
+
+    Earlier code flattened {required_keys:[...]} to a comma-joined string, which
+    silently disabled required_keys enforcement (the runner then mis-read the
+    string as a file path).
+    """
+
+    def _write(self, tmp_path, contract):
+        cfg = {
+            "pipeline": {"name": "oc", "version": "1.0"},
+            "paths": {},
+            "stages": [
+                {"name": "s1", "command": "echo hi", "type": "command",
+                 "output_contract": contract},
+            ],
+        }
+        p = tmp_path / "oc.yaml"
+        p.write_text(yaml.dump(cfg))
+        return p
+
+    def test_required_keys_dict_preserved(self, tmp_path):
+        cfg = load_config(self._write(tmp_path, {"required_keys": ["colors", "tone"]}))
+        oc = cfg.stages[0].output_contract
+        assert isinstance(oc, dict)
+        assert oc["required_keys"] == ["colors", "tone"]
+
+    def test_empty_contract_normalised_to_none(self, tmp_path):
+        cfg = load_config(self._write(tmp_path, {}))
+        assert cfg.stages[0].output_contract is None
+
+    def test_string_path_contract_unchanged(self, tmp_path):
+        cfg = load_config(self._write(tmp_path, "contracts/s1.yaml"))
+        assert cfg.stages[0].output_contract == "contracts/s1.yaml"
 
 
 class TestExtractMeaningfulContent:

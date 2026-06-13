@@ -1,0 +1,246 @@
+interview_template: campaign-lifecycle
+pipeline:
+  name: "campaign-lifecycle-${campaign_slug}"
+  version: "0.2.0"
+  description: "Campaign intelligence lifecycle: ${topic}"
+variables:
+  campaign_slug: "campaign"
+  topic: ""
+  tenant_id: ""
+  tenant_slug: "ceremonia"
+  tenant_root: ""
+  include_presentation: "false"
+  side_effect_mode: "generate_only"
+cognition:
+  profile: standard
+  reasoning_effort: medium
+paths:
+  base: "/tmp/clawpipe-runs/${pipeline_id}"
+  artifacts: "${base}/artifacts"
+  logs: "${base}/logs"
+defaults:
+  timeout: 600
+  max_retries: 0
+  backoff: none
+phases:
+  intelligence:
+    cognition:
+      profile: extended
+      reasoning_effort: high
+    stages:
+      - name: design-system-preflight
+        type: command
+        command: >-
+          python3 scripts/website/design_system_preflight.py
+          --tenant ${tenant_slug} --tenant-root ${tenant_root}
+        agent_id: quality/qa-engineer
+        # Stage 0 — fail-closed before any campaign artifact is produced.
+      - name: campaign-contracts
+        type: command
+        depends_on: [design-system-preflight]
+        command: >-
+          python3 scripts/campaign_intelligence_contracts.py
+          write-demo-bundle
+          --output-dir ${artifacts}/campaign-intelligence
+          --campaign-title "${topic}"
+          --tenant-slug "${tenant_slug}"
+          --include-presentation "${include_presentation}"
+      - name: validate-campaign-contracts
+        type: command
+        depends_on: [campaign-contracts]
+        command: >-
+          python3 scripts/campaign_intelligence_contracts.py
+          validate-dir ${artifacts}/campaign-intelligence
+      - name: campaign-photo-selection
+        type: skill
+        skill: homepage-photo-selector
+        agent: creative-director
+        output_format: json
+        depends_on: [validate-campaign-contracts]
+        command: >-
+          Select tenant-approved Ceremonia imagery for campaign landing, thank-you,
+          replay, and optional presentation artifacts. Use
+          lumina-tenant-ceremonia/site/DESIGN.md and return JSON with selected_image_refs,
+          alt text, source_skill=homepage-photo-selector, and license metadata.
+  generation:
+    cognition:
+      profile: extended
+      reasoning_effort: high
+    stages:
+      - name: landing-page
+        type: skill
+        skill: ceremonia-page-copywriter
+        agent: marketing/ceremonia-page-copywriter
+        output_format: tsx
+        depends_on: [campaign-photo-selection]
+        command: >-
+          Author the campaign landing page from
+          $CLAWPIPE_ARTIFACTS/campaign-intelligence/artifact-briefs/landing.yaml.
+          Use tenant DESIGN.md, var(--site-*) design tokens, selected_image_refs,
+          and the existing RegistrationForm with campaign id/token and redirectTo
+          /live/${campaign_slug}/thank-you. Return TSX content only.
+      - name: thank-you-page
+        type: skill
+        skill: ceremonia-page-copywriter
+        agent: marketing/ceremonia-page-copywriter
+        output_format: tsx
+        depends_on: [landing-page]
+        command: >-
+          Author the generated campaign thank-you route from
+          $CLAWPIPE_ARTIFACTS/campaign-intelligence/artifact-briefs/thank-you.yaml.
+          Use tenant DESIGN.md, design tokens, selected_image_refs, and a next step
+          back to replay or calendar. Return TSX content only.
+      - name: replay-page
+        type: skill
+        skill: replay-page
+        agent: campaigns/orchestration/replay-page
+        output_format: tsx
+        depends_on: [thank-you-page]
+        prune_when: "intent.include_presentation == false"
+        command: >-
+          Author the generated replay page from
+          $CLAWPIPE_ARTIFACTS/campaign-intelligence/artifact-briefs/replay.yaml.
+          Use tenant DESIGN.md, design tokens, selected_image_refs, and source refs.
+          Return TSX content only.
+      - name: registration-confirmation-email
+        type: skill
+        skill: email-campaign-html
+        agent: engineering/email-engineer
+        output_format: tsx
+        depends_on: [landing-page]
+        command: >-
+          Author a renderable React Email registration confirmation from the campaign
+          email brief. It will be stored as campaign_assets.email_transactional with
+          metadata.transactional_type=registration_confirmation and side_effect_mode=generate_only.
+          Return TSX content only.
+      - name: outbound-email-drafts
+        type: skill
+        skill: email-copy
+        agent: content/copywriter
+        output_format: json
+        depends_on: [registration-confirmation-email]
+        command: >-
+          Draft outbound list email variants from the campaign sequence plan. Include
+          timing, intent bucket, audience, consent, suppression, source claim ids, and
+          side_effect_mode=generate_only. Do not send, schedule, queue, publish, or call providers.
+      - name: nurture-email-drafts
+        type: skill
+        skill: email-sequences
+        agent: campaigns/email-strategist
+        output_format: json
+        depends_on: [outbound-email-drafts]
+        command: >-
+          Draft nurture email content compatible with existing lead-management/nurture
+          review. Include timing, audience, consent, suppression, source claim ids, and
+          side_effect_mode=generate_only. Do not send, schedule, queue, publish, call
+          providers, or enable a live nurture send path.
+      - name: upsell-brief
+        type: agent_dispatch
+        agent_id: marketing/funnel-strategist
+        output_format: yaml
+        depends_on: [nurture-email-drafts]
+        command: >-
+          Create the operator-review upsell brief from
+          $CLAWPIPE_ARTIFACTS/campaign-intelligence/artifact-briefs/upsell.yaml.
+          Return YAML with generator_type=agent_dispatch, side_effect_mode=generate_only,
+          source_refs, claim_ids, and no publish or record-create instruction.
+      - name: sms-draft
+        type: skill
+        skill: sms-copy
+        agent: content/sms-copywriter
+        output_format: json
+        depends_on: [upsell-brief]
+        command: >-
+          Draft SMS copy only from the sms-high-intent brief. Return copy and metadata
+          with sendable=false, schedulable=false, side_effect_mode=generate_only. Do not
+          send, schedule, queue, publish, call providers, or create records.
+      - name: lobster-artifact-manifest
+        type: command
+        depends_on:
+          - landing-page
+          - thank-you-page
+          - replay-page
+          - registration-confirmation-email
+          - outbound-email-drafts
+          - nurture-email-drafts
+          - upsell-brief
+          - sms-draft
+        command: >-
+          lobster run workflows/campaign-intelligence-artifacts.lobster
+          --arg campaign_slug="${campaign_slug}"
+          --arg tenant_slug="${tenant_slug}"
+          --arg side_effect_mode=generate_only
+          && python3 scripts/campaign_intelligence_contracts.py
+          write-generated-asset-manifest
+          --contracts-dir ${artifacts}/campaign-intelligence
+          --output ${artifacts}/campaign-intelligence/generated-assets.yaml
+  presentation:
+    cognition:
+      profile: extended
+      reasoning_effort: high
+    stages:
+      - name: presentation-run
+        type: agent_dispatch
+        agent_id: campaigns/presentation-orchestrator
+        output_format: yaml
+        depends_on: [validate-campaign-contracts]
+        prune_when: "intent.include_presentation == false"
+        command: >-
+          Run Presentation Orchestrator as an optional Campaign graph capability.
+          Output YAML with presentation_slug, run_id, handoff_path, preview_artifact,
+          generator_type=agent_dispatch, side_effect_mode=generate_only, and no
+          campaign registration authority.
+        output_contract:
+          required_keys: [presentation_slug, run_id, handoff_path, preview_artifact]
+      - name: validate-presentation-handoff
+        type: command
+        depends_on: [presentation-run]
+        prune_when: "intent.include_presentation == false"
+        command: >-
+          python3 scripts/clawpipe_presentation_handoff.py
+          --manifest "$CLAWPIPE_ARTIFACTS/presentation-run/output.yaml"
+          --expected-run-id "${pipeline_id}"
+          --artifact-root "$CLAWPIPE_ARTIFACTS"
+  quality:
+    cognition:
+      profile: standard
+      reasoning_effort: medium
+    stages:
+      - name: validate-generated-provenance
+        type: command
+        depends_on:
+          - landing-page
+          - thank-you-page
+          - replay-page
+          - registration-confirmation-email
+          - outbound-email-drafts
+          - nurture-email-drafts
+          - upsell-brief
+          - sms-draft
+          - lobster-artifact-manifest
+        command: >-
+          python3 scripts/campaign_intelligence_contracts.py
+          validate-dir ${artifacts}/campaign-intelligence
+          --asset-manifest ${artifacts}/campaign-intelligence/generated-assets.yaml
+      - name: campaign-approval
+        type: approval
+        depends_on: [validate-generated-provenance, validate-presentation-handoff]
+        preview_template: "Campaign intelligence for '${campaign_slug}' is ready for generate-only review"
+  review:
+    cognition:
+      profile: simple
+      reasoning_effort: low
+    stages:
+      - name: persist-campaign-intelligence
+        type: command
+        depends_on: [campaign-approval]
+        condition: "$campaign-approval.approved"
+        command: >-
+          python3 scripts/campaign_intelligence_contracts.py
+          validate-dir ${artifacts}/campaign-intelligence
+      - name: admin-workbench-ready
+        type: command
+        depends_on: [persist-campaign-intelligence]
+        condition: "$campaign-approval.approved"
+        command: >-
+          printf 'campaign-intelligence generate-only workbench metadata ready\n'

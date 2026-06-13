@@ -74,7 +74,7 @@ class TestRunAction:
             })
 
         MockRunner.assert_called_once_with("/tmp/pipeline.yaml")
-        MockRunner.return_value.run.assert_called_once_with("test-run-01")
+        MockRunner.return_value.run.assert_called_once_with("test-run-01", args=None)
         assert result["status"] == "ok"
         assert result["pipeline_id"] == "test-run-01"
 
@@ -90,7 +90,7 @@ class TestRunAction:
                 "config_path": "/tmp/pipeline.yaml",
             })
 
-        MockRunner.return_value.run.assert_called_once_with(None)
+        MockRunner.return_value.run.assert_called_once_with(None, args=None)
 
     def test_run_returns_model_dump_exclude_none(self):
         """run action returns model_dump(exclude_none=True) result."""

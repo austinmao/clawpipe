@@ -54,7 +54,7 @@ pytest tests/test_state.py -v
 pytest tests/ -k "test_retry_on_transient" -v
 ```
 
-Integration tests (Paperclip, Opik, Mem0, ClawWrap) live under `tests/integrations/` and require live services. They are skipped automatically when the relevant env vars or services are absent — do not mock them out.
+Integration tests (Opik, Mem0, ClawWrap) live under `tests/integrations/` and require live services. They are skipped automatically when the relevant env vars or services are absent — do not mock them out.
 
 ## Coverage
 

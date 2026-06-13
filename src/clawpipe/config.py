@@ -48,7 +48,11 @@ def _resolve_template(template: str, vars: dict[str, str]) -> str:
     return _TEMPLATE_VAR_RE.sub(_replace, template)
 
 
-def _resolve_paths(paths: dict[str, str], pipeline_id: Optional[str]) -> dict[str, str]:
+def _resolve_paths(
+    paths: dict[str, str],
+    pipeline_id: Optional[str],
+    args: Optional[dict[str, Any]] = None,
+) -> dict[str, str]:
     """Resolve path templates in-order.
 
     Paths may reference ${pipeline_id} and earlier-defined path keys via ${key}.
@@ -76,6 +80,10 @@ def _resolve_paths(paths: dict[str, str], pipeline_id: Optional[str]) -> dict[st
     base_vars: dict[str, str] = {}
     if pipeline_id:
         base_vars["pipeline_id"] = pipeline_id
+    if args:
+        for key, value in args.items():
+            if isinstance(value, (str, int, float)):
+                base_vars[key] = str(value)
 
     for key, raw_value in paths.items():
         resolve_vars = {**base_vars, **resolved}
@@ -170,6 +178,88 @@ def load_config(
             f"Config missing required 'pipeline' key: {config_path}"
         )
 
+    args = args or {}
+
+    # Backward-compat: old templates use phases:{name:{stages:[]}} format.
+    # Flatten to top-level stages list if present and stages key absent.
+    if "phases" in raw and "stages" not in raw:
+        raw = dict(raw)
+        flat_stages: list = []
+        for _phase_name, phase_body in (raw.get("phases") or {}).items():
+            if isinstance(phase_body, dict):
+                for stage in phase_body.get("stages", []):
+                    flat_stages.append(stage)
+        raw["stages"] = flat_stages
+    # Backward-compat: pipeline.version was not required before 0.6.0
+    if isinstance(raw.get("pipeline"), dict) and "version" not in raw["pipeline"]:
+        raw = dict(raw)
+        raw["pipeline"] = dict(raw["pipeline"], version="1.0")
+    # Backward-compat: paths was implicit empty dict
+    if "paths" not in raw:
+        raw = dict(raw)
+        raw["paths"] = {}
+
+    # Normalize skill names: slashes not allowed, replace with hyphens.
+    #
+    # NOTE: output_contract is intentionally left untouched. StageConfig.output_contract
+    # is Optional[Any], so an inline contract dict ({required_keys, rubric, pass_score})
+    # is preserved and enforced by the runner's _verify_output_contract. Earlier code
+    # flattened the dict to a comma-joined string here, which silently disabled
+    # required_keys enforcement (the runner then mis-read the string as a file path).
+    if "stages" in raw:
+        migrated: list = []
+        for stage in raw["stages"]:
+            if isinstance(stage, dict):
+                stage = dict(stage)
+                # Drop an empty inline contract so it doesn't masquerade as a file path.
+                oc = stage.get("output_contract")
+                if isinstance(oc, dict) and not (
+                    oc.get("required_keys") or oc.get("rubric") or oc.get("pass_score")
+                ):
+                    stage["output_contract"] = None
+                if isinstance(stage.get("skill"), str) and "/" in stage["skill"]:
+                    stage["skill"] = stage["skill"].replace("/", "-")
+            migrated.append(stage)
+        raw = dict(raw)
+        raw["stages"] = migrated
+
+    full_dag = raw.get("full_dag")
+    wants_full_dag = (
+        isinstance(full_dag, dict)
+        and (
+            args.get("mode") == "full_dag"
+            or ("tenant_root" in args and "slug" not in args)
+        )
+    )
+    if wants_full_dag:
+        full_dag_stages = full_dag.get("stages")
+        if not isinstance(full_dag_stages, list) or not full_dag_stages:
+            raise ValueError("full_dag selected but full_dag.stages is empty")
+        raw = dict(raw)
+        raw["stages"] = full_dag_stages
+
+    # Transform phases → flat stages if the template uses the phases-grouped format.
+    # Templates may organize stages under named phases (discovery, extraction, etc.)
+    # for readability; the runner only needs a flat ordered list.
+    if "phases" in raw and "stages" not in raw:
+        raw = dict(raw)
+        all_stages: list[Any] = []
+        for phase_data in raw["phases"].values():
+            if isinstance(phase_data, dict):
+                all_stages.extend(phase_data.get("stages", []))
+        raw["stages"] = all_stages
+
+    # Add defaults for fields that templates commonly omit.
+    if "paths" not in raw:
+        raw = dict(raw)
+        raw["paths"] = {}
+
+    # Ensure pipeline block has a version (required by PipelineBlock).
+    pipeline_block = raw.get("pipeline")
+    if isinstance(pipeline_block, dict) and "version" not in pipeline_block:
+        raw = dict(raw)
+        raw["pipeline"] = {**pipeline_block, "version": "1.0.0"}
+
     # Build the Pydantic model — this runs StageConfig and PipelineConfig validators
     config = PipelineConfig(**raw)
 
@@ -177,7 +267,7 @@ def load_config(
     _detect_cycles(config.stages)
 
     # Path template resolution + sanitization
-    resolved_paths = _resolve_paths(config.paths, pipeline_id)
+    resolved_paths = _resolve_paths(config.paths, pipeline_id, args)
     # Return a new config with resolved paths (model_copy for immutability)
     config = config.model_copy(update={"paths": resolved_paths})
 

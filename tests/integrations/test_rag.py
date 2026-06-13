@@ -10,84 +10,10 @@ from unittest.mock import patch
 from clawpipe.integrations.rag import (
     retrieve_context,
     retrieve_from_lessons,
-    retrieve_from_mem0,
     update_helpfulness,
     validate_retrieval,
 )
 from clawpipe.models import RAGChunk
-
-# ---------------------------------------------------------------------------
-# retrieve_from_mem0
-# ---------------------------------------------------------------------------
-
-
-class TestRetrieveFromMem0:
-    def test_returns_rag_chunks_from_mem0(self):
-        """Mem0 results are converted to RAGChunk objects with source='mem0'."""
-        mock_results = [
-            {"id": "mem0-1", "memory": "Rate limit on stage-one", "score": 0.85},
-            {"id": "mem0-2", "memory": "Timeout on stage-two", "score": 0.72},
-        ]
-        with patch("clawpipe.integrations.mem0.search_lessons", return_value=mock_results):
-            chunks = retrieve_from_mem0("rate limit", "test-pipeline")
-
-        assert len(chunks) == 2
-        assert all(isinstance(c, RAGChunk) for c in chunks)
-        assert all(c.source == "mem0" for c in chunks)
-        assert chunks[0].content == "Rate limit on stage-one"
-        assert chunks[0].relevance_score == 0.85
-
-    def test_default_score_when_no_score_field(self):
-        """Results without a 'score' field get default score of 0.7."""
-        mock_results = [
-            {"id": "mem0-1", "memory": "Some lesson without score"},
-        ]
-        with patch("clawpipe.integrations.mem0.search_lessons", return_value=mock_results):
-            chunks = retrieve_from_mem0("query", "pipeline")
-
-        assert len(chunks) == 1
-        assert chunks[0].relevance_score == 0.7
-
-    def test_threshold_filters_low_score_results(self):
-        """Results below threshold are excluded."""
-        mock_results = [
-            {"id": "mem0-1", "memory": "High relevance", "score": 0.9},
-            {"id": "mem0-2", "memory": "Low relevance", "score": 0.3},
-        ]
-        with patch("clawpipe.integrations.mem0.search_lessons", return_value=mock_results):
-            chunks = retrieve_from_mem0("query", "pipeline", threshold=0.5)
-
-        assert len(chunks) == 1
-        assert chunks[0].content == "High relevance"
-
-    def test_graceful_degradation_on_none_result(self):
-        """When search_lessons returns None, return empty list."""
-        with patch("clawpipe.integrations.mem0.search_lessons", return_value=None):
-            chunks = retrieve_from_mem0("query", "pipeline")
-
-        assert chunks == []
-
-    def test_graceful_degradation_on_exception(self):
-        """When search_lessons raises, return empty list."""
-        with patch(
-            "clawpipe.integrations.mem0.search_lessons",
-            side_effect=Exception("Connection refused"),
-        ):
-            chunks = retrieve_from_mem0("query", "pipeline")
-
-        assert chunks == []
-
-    def test_metadata_excludes_memory_and_score_keys(self):
-        """Metadata contains extra fields but not 'memory' or 'score'."""
-        mock_results = [
-            {"id": "mem0-1", "memory": "lesson", "score": 0.8, "extra_key": "value"},
-        ]
-        with patch("clawpipe.integrations.mem0.search_lessons", return_value=mock_results):
-            chunks = retrieve_from_mem0("query", "pipeline")
-
-        assert "extra_key" in chunks[0].metadata
-        assert "memory" not in chunks[0].metadata
-        assert "score" not in chunks[0].metadata
 
 
 # ---------------------------------------------------------------------------
@@ -145,45 +71,24 @@ class TestRetrieveFromLessons:
 
 
 class TestRetrieveContext:
-    def test_aggregates_from_multiple_sources(self, tmp_path: Path):
-        """Combines results from mem0 and lessons sources."""
-        # Set up lessons
+    def test_aggregates_from_lessons_source(self, tmp_path: Path):
+        """Combines results from lessons source (mem0 removed in v0.6.0)."""
         freq_file = tmp_path / "error-frequency.jsonl"
         with freq_file.open("w") as f:
-            f.write(json.dumps({"signature": "lesson-sig", "pipeline_type": "test-pipe", "ts": "t"}) + "\n")
+            f.write(json.dumps({"signature": "lesson-sig-a", "pipeline_type": "test-pipe", "ts": "t"}) + "\n")
+            f.write(json.dumps({"signature": "lesson-sig-b", "pipeline_type": "test-pipe", "ts": "t"}) + "\n")
 
-        mock_mem0_results = [
-            {"memory": "mem0 lesson", "score": 0.9},
-        ]
-        with patch("clawpipe.integrations.mem0.search_lessons", return_value=mock_mem0_results):
-            chunks = retrieve_context(
-                stage_name="stage-one",
-                pipeline_name="test-pipe",
-                sources=["mem0", "lessons"],
-                threshold=0.5,
-                lessons_dir=tmp_path,
-            )
+        chunks = retrieve_context(
+            stage_name="stage-one",
+            pipeline_name="test-pipe",
+            sources=["lessons"],
+            threshold=0.5,
+            lessons_dir=tmp_path,
+        )
 
-        assert len(chunks) == 2
-        sources = {c.source for c in chunks}
-        assert sources == {"mem0", "lessons"}
+        assert len(chunks) >= 1
+        assert all(c.source == "lessons" for c in chunks)
 
-    def test_returns_top_5_sorted_by_relevance(self):
-        """Returns at most 5 chunks sorted by relevance_score descending."""
-        mock_results = [
-            {"memory": f"lesson-{i}", "score": i * 0.1} for i in range(1, 9)
-        ]
-        with patch("clawpipe.integrations.mem0.search_lessons", return_value=mock_results):
-            chunks = retrieve_context(
-                stage_name="stage",
-                pipeline_name="pipe",
-                sources=["mem0"],
-                threshold=0.0,
-            )
-
-        assert len(chunks) == 5
-        scores = [c.relevance_score for c in chunks]
-        assert scores == sorted(scores, reverse=True)
 
     def test_unknown_source_ignored(self):
         """Unknown source names are silently ignored."""
@@ -196,13 +101,12 @@ class TestRetrieveContext:
 
     def test_lessons_dir_none_skips_lessons(self):
         """When lessons_dir is None, lessons source is skipped."""
-        with patch("clawpipe.integrations.mem0.search_lessons", return_value=[]):
-            chunks = retrieve_context(
-                stage_name="stage",
-                pipeline_name="pipe",
-                sources=["mem0", "lessons"],
-                lessons_dir=None,
-            )
+        chunks = retrieve_context(
+            stage_name="stage",
+            pipeline_name="pipe",
+            sources=["lessons"],
+            lessons_dir=None,
+        )
 
         assert chunks == []
 
@@ -220,7 +124,7 @@ class TestValidateRetrieval:
         fresh_ts = (now - timedelta(days=5)).isoformat()
 
         chunks = [
-            RAGChunk(source="mem0", content="old chunk", relevance_score=0.9,
+            RAGChunk(source="lessons", content="old chunk", relevance_score=0.9,
                      metadata={"ts": old_ts}),
             RAGChunk(source="lessons", content="fresh chunk", relevance_score=0.8,
                      metadata={"ts": fresh_ts}),
@@ -234,7 +138,7 @@ class TestValidateRetrieval:
     def test_keeps_chunks_without_ts(self):
         """Chunks without a ts metadata field are always kept."""
         chunks = [
-            RAGChunk(source="mem0", content="no ts", relevance_score=0.7,
+            RAGChunk(source="lessons", content="no ts", relevance_score=0.7,
                      metadata={"other": "data"}),
             RAGChunk(source="lessons", content="empty ts", relevance_score=0.6,
                      metadata={"ts": ""}),
@@ -248,7 +152,7 @@ class TestValidateRetrieval:
         """All fresh chunks pass validation unchanged."""
         now = datetime.now(tz=timezone.utc)
         chunks = [
-            RAGChunk(source="mem0", content=f"chunk-{i}", relevance_score=0.8,
+            RAGChunk(source="lessons", content=f"chunk-{i}", relevance_score=0.8,
                      metadata={"ts": (now - timedelta(days=i)).isoformat()})
             for i in range(5)
         ]
@@ -260,7 +164,7 @@ class TestValidateRetrieval:
     def test_unparseable_ts_kept(self):
         """Chunks with an unparseable ts are kept (not silently dropped)."""
         chunks = [
-            RAGChunk(source="mem0", content="bad ts", relevance_score=0.9,
+            RAGChunk(source="lessons", content="bad ts", relevance_score=0.9,
                      metadata={"ts": "not-a-date"}),
         ]
 

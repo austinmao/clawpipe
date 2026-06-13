@@ -22,7 +22,7 @@ class TestFactoryRunnerRoundtrip:
         with open(output) as f:
             data = yaml.safe_load(f)
         config = PipelineConfig(**data)
-        assert len(config.stages) == 15
+        assert len(config.stages) == 17  # 15 baseline + design-system-preflight + design-system-load (spec-170)
         assert config.pipeline.name
 
     def test_compiled_yaml_dag_computes_waves(self, tmp_path):
@@ -78,8 +78,8 @@ class TestFactoryRunnerRoundtrip:
         config = PipelineConfig(**data)
         waves = validate_dag(config.stages, config.paths)
         assert len(waves) > 0
-        # Should have fewer stages than full template
-        assert len(config.stages) < 15
+        # Should have fewer stages than full template (spec-170: full=17)
+        assert len(config.stages) < 17
 
     def test_compiled_yaml_with_cognition_registry_has_models(self, tmp_path):
         """Factory output with registry should have model overrides in the YAML."""
